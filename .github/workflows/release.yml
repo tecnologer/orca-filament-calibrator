@@ -4,6 +4,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:   # relanzar a mano: Actions → release → Run workflow → elegir el tag en "Use workflow from"
 
 permissions:
   contents: write   # crear el release
