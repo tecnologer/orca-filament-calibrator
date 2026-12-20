@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.svg" alt="Filament Calibrator icon: a filament spool measured with calipers" width="128" height="128"></p>
+
 # orca-filament-calibrator
 
 Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you through the calibration tests, turns what you read off each print into profile values, and writes them into the filament profile.

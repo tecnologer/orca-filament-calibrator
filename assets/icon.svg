@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Filament Calibrator">
+  <rect width="512" height="512" rx="112" fill="#EEF2F5"/>
+  <!-- filamento que baja del carrete hasta el vernier -->
+  <path d="M235 284V402" stroke="#F0892B" stroke-width="24" stroke-linecap="round"/>
+  <!-- carrete en 3/4 -->
+  <ellipse cx="165" cy="188" rx="66" ry="126" fill="#2B3640"/>
+  <clipPath id="body"><path d="M165 82H335V294H165A56 106 0 0 1 165 82z"/></clipPath>
+  <path d="M165 82H335V294H165A56 106 0 0 1 165 82z" fill="#F0892B"/>
+  <g fill="none" stroke="#C96A17" stroke-width="4" clip-path="url(#body)"><path d="M117 82A62 106 0 0 1 117 294"/><path d="M135 82A62 106 0 0 1 135 294"/><path d="M153 82A62 106 0 0 1 153 294"/><path d="M171 82A62 106 0 0 1 171 294"/><path d="M189 82A62 106 0 0 1 189 294"/><path d="M207 82A62 106 0 0 1 207 294"/><path d="M225 82A62 106 0 0 1 225 294"/><path d="M243 82A62 106 0 0 1 243 294"/><path d="M261 82A62 106 0 0 1 261 294"/><path d="M279 82A62 106 0 0 1 279 294"/><path d="M297 82A62 106 0 0 1 297 294"/><path d="M315 82A62 106 0 0 1 315 294"/><path d="M333 82A62 106 0 0 1 333 294"/></g>
+  
+  <ellipse cx="335" cy="188" rx="76" ry="130" fill="#2B3640"/>
+  <ellipse cx="335" cy="188" rx="64" ry="116" fill="none" stroke="#1A222A" stroke-width="6"/>
+  <ellipse cx="335" cy="188" rx="22" ry="38" fill="#1A222A"/><ellipse cx="335" cy="188" rx="9" ry="16" fill="#EEF2F5"/>
+  <!-- vernier: las mordazas aprietan el filamento por los lados (así se mide el diámetro) -->
+  <g stroke="#2B3640" stroke-width="6" stroke-linejoin="round">
+    <rect x="96" y="414" width="320" height="46" rx="8" fill="#C9D3DB"/>
+    <path d="M177 414V350l46 -26v90z" fill="#C9D3DB"/>
+    <path d="M248 414V324l46 26v64z" fill="#9AA8B4"/>
+    <rect x="238" y="404" width="78" height="66" rx="10" fill="#9AA8B4"/>
+  </g>
+  <path d="M336 414v20M356 414v12M376 414v20M396 414v12" stroke="#2B3640" stroke-width="5"/>
+</svg>
