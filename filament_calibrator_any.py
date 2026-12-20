@@ -39,6 +39,28 @@ LEVELS = {
     "thorough": ["temp", "mvs", "pa", "flow_pass1", "flow_pass2", "retraction"],
 }
 
+# Modo "Tengo un problema": síntoma -> pruebas que lo corrigen. Solo lo que se arregla en el
+# perfil de filamento; agujeros, pata de elefante o enfriamiento son del perfil de proceso.
+SYMPTOMS = {
+    "stringing": ["temp", "retraction"],
+    "extrusion": ["flow_yolo"],
+    "corners": ["pa"],
+    "fast": ["mvs"],
+    "layers": ["temp"],
+    "size": ["shrink"],
+}
+STEP_ORDER = ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink"]
+SHRINK_RATIO = (80, 120)  # medida real / modelo en %; más de un 20 % no es contracción
+
+
+def steps_for(symptoms):
+    """Síntomas elegidos -> pruebas, sin repetir y en el orden en que conviene hacerlas."""
+    chosen = set(symptoms or [])
+    if not chosen or not chosen <= SYMPTOMS.keys():
+        raise ValueError(f"symptoms: {symptoms!r}")
+    wanted = {step for sym in chosen for step in SYMPTOMS[sym]}
+    return [step for step in STEP_ORDER if step in wanted]
+
 # Claves de filamento que el wizard lee como base y puede escribir.
 KEYS = [
     "nozzle_temperature",
@@ -50,6 +72,7 @@ KEYS = [
     "filament_retraction_length",
 ]
 
+HISTORY_MAX = 30  # calibraciones guardadas en el historial
 DEFAULT_CONFIG = {"show_tips": True}  # consejos abiertos por defecto; se cambia desde el wizard
 RETR_BASE = 0.4  # GCode.cpp: length = start + floor(max(0, z - 0.4)) * step
 MVS_MARGIN = 0.85  # 15 % de margen sobre el máximo medido (wiki: 10-20 %)
@@ -182,6 +205,8 @@ def step_params(step, bowden, cur, kind="PLA"):
         method = {"flow_yolo": "yolo", "flow_pass1": "pass1", "flow_pass2": "pass2"}[step]
         return {"test": "flow_ratio", "method": method,
                 "top_surface_pattern": prof.get("flow_pattern", "archimedeanchords")}
+    if step == "shrink":     # se mide una pieza ya impresa: no hay prueba de Orca
+        return {}
     if step == "retraction":
         if bowden:
             return {"test": "retraction", "start": 1, "end": 6, "step": 0.2}
@@ -206,6 +231,8 @@ def reading_range(step, p):
         return (-20, 20)
     if step == "flow_pass2":
         return (-9, 0)
+    if step == "shrink":
+        return SHRINK_RATIO
     raise ValueError(f"unknown step {step}")
 
 
@@ -289,6 +316,10 @@ def compute(step, reading, cur, p):
     if step == "retraction":  # GCode.cpp Calib_Retraction_tower
         length = p["start"] + math.floor(max(0.0, reading - RETR_BASE) + 1e-9) * p["step"]
         return {"filament_retraction_length": fmt(round(min(length, p["end"]), 2))}
+    if step == "shrink":  # Orca escala la pieza por 1/contracción: la nueva absorbe el error medido
+        lo, hi = BASIC["filament_shrink"][2:]
+        shrink = first_float(cur.get("filament_shrink"), 100) * reading / 100
+        return {"filament_shrink": fmt(round(min(hi, max(lo, shrink)), 2))}
     raise ValueError(f"unknown step {step}")
 
 
@@ -329,7 +360,7 @@ class Session:
         y devuelve los valores nuevos."""
         step, cur = self.step, self.current()
         result = apply_overrides(compute(step, reading, cur, self.params()), overrides)
-        if step.startswith("flow") and self.level != "quick" and not self.pa_rechecked:
+        if step.startswith("flow") and self.level in ("standard", "thorough") and not self.pa_rechecked:
             delta = abs(first_float(result["filament_flow_ratio"]) - first_float(cur.get("filament_flow_ratio"), 1.0))
             if delta >= PA_RECHECK_FLOW_DELTA:
                 self.steps.insert(self.idx + 1, "pa")
@@ -424,7 +455,7 @@ I18N = {
         "err_empty": "Escribe un número.",
         "err_pick": "Elige un valor.",
         "err_range": "Debe estar entre {min} y {max}.",
-        "confirm_reset": "¿Descartar la calibración en curso y empezar de nuevo?",
+        "confirm_reset": "¿Cancelar la calibración? Los valores que ya aplicó siguen en el filamento, sin guardar. Puedes restaurar los originales.",
         "btn_cancel": "Cancelar",
         "working": "Procesando…",
         "choose_brand": "Marca:",
@@ -482,7 +513,7 @@ I18N = {
         "basic_hint": "Se guarda solo lo que cambies.",
         "pick": "Elegir…",
         "clear": "Quitar",
-        "save_manual": "Valores aplicados. Pulsa Guardar en la pestaña Filamento y guárdalo como: {name}",
+        "save_manual": "Valores aplicados, pero todavía no están guardados. En Orca pulsa Guardar en la sección Filamento y guárdalo como «{name}»; si antes cambias de filamento o cierras Orca, se pierden.",
         "saved": "Perfil guardado como {name}.",
         "error": "Error: {msg}",
         "variant_unknown": "No se pudo saber qué variante de extrusor usa la impresora (¿boquillas distintas?). Edita el preset en Orca.",
@@ -494,6 +525,28 @@ I18N = {
         "ask_flow_pass1": "Modificador del bloque más liso (-20 a 20):",
         "ask_flow_pass2": "Modificador del bloque más liso (-9 a 0):",
         "ask_retraction": "Altura (mm) donde empieza la primera sección sin hilos:",
+        "level_problem": "Tengo un problema: corrige solo lo que falla",
+        "choose_symptoms": "¿Qué falla en tus impresiones? Puedes elegir varios.",
+        "sym_stringing": "Hilos o goteo entre partes",
+        "sym_extrusion": "Huecos entre líneas o superficie superior rugosa (sobre o subextrusión)",
+        "sym_corners": "Esquinas abultadas o redondeadas, o un hueco justo después de cada esquina",
+        "sym_fast": "Subextrusión solo en las partes rápidas",
+        "sym_layers": "Capas que se separan o piezas que se rompen fácil",
+        "sym_size": "La pieza sale más grande o más chica que el modelo",
+        "err_symptom": "Elige al menos un problema.",
+        "name_shrink": "Tamaño de la pieza",
+        "purpose_shrink": "Algunos materiales se encogen al enfriarse y las piezas salen más chicas (o más grandes) que el modelo. La contracción (XY) del filamento hace que Orca escale la pieza para compensarlo.",
+        "how_shrink": "Usa una pieza con un lado largo y recto: 50 mm o más; cuanto más largo, más precisa la corrección. Mide ese lado con un vernier en varios puntos y usa el promedio. Si el error está solo en los agujeros o en la primera capa, no es contracción: eso se ajusta en el perfil de proceso.",
+        "i_measure_part": "Esta corrección no necesita una prueba de calibración: basta con medir una pieza que ya imprimiste con este filamento.",
+        "ask_expected": "Medida en el modelo (mm):",
+        "ask_shrink": "Medida real de la pieza (mm):",
+        "err_ratio": "Las medidas difieren más de un 20 %; revísalas.",
+        "k_filament_shrink": "Contracción (XY)",
+        "btn_keep": "Terminar sin restaurar",
+        "btn_restore": "Restaurar valores originales",
+        "restored": "Valores originales restaurados: {values}",
+        "history": "Calibraciones anteriores",
+        "btn_reapply": "Aplicar de nuevo",
     },
     "en": {
         "title": "Filament calibrator",
@@ -564,7 +617,7 @@ I18N = {
         "err_empty": "Enter a number.",
         "err_pick": "Pick a value.",
         "err_range": "Must be between {min} and {max}.",
-        "confirm_reset": "Discard the current calibration and start over?",
+        "confirm_reset": "Cancel the calibration? The values it already applied stay in the filament, unsaved. You can restore the original ones.",
         "btn_cancel": "Cancel",
         "working": "Working…",
         "choose_brand": "Brand:",
@@ -622,7 +675,7 @@ I18N = {
         "basic_hint": "Only what you change is saved.",
         "pick": "Pick…",
         "clear": "Clear",
-        "save_manual": "Values applied. Press Save in the Filament tab and save it as: {name}",
+        "save_manual": "Values applied, but not saved yet. In Orca press Save in the Filament section and save it as \u201c{name}\u201d; if you switch filaments or close Orca first, they are lost.",
         "saved": "Profile saved as {name}.",
         "error": "Error: {msg}",
         "variant_unknown": "Couldn't tell which extruder variant the printer uses (different nozzles?). Edit the preset in Orca.",
@@ -634,6 +687,190 @@ I18N = {
         "ask_flow_pass1": "Modifier of the smoothest block (-20 to 20):",
         "ask_flow_pass2": "Modifier of the smoothest block (-9 to 0):",
         "ask_retraction": "Height (mm) where the first stringing-free section starts:",
+        "level_problem": "I have a problem: fix only what fails",
+        "choose_symptoms": "What goes wrong in your prints? You can pick several.",
+        "sym_stringing": "Strings or oozing between parts",
+        "sym_extrusion": "Gaps between lines or a rough top surface (over- or under-extrusion)",
+        "sym_corners": "Bulging or rounded corners, or a gap right after each corner",
+        "sym_fast": "Under-extrusion only in the fast sections",
+        "sym_layers": "Layers splitting or parts that break easily",
+        "sym_size": "The part comes out bigger or smaller than the model",
+        "err_symptom": "Pick at least one problem.",
+        "name_shrink": "Part size",
+        "purpose_shrink": "Some materials shrink as they cool, so parts come out smaller (or bigger) than the model. The filament's Shrinkage (XY) makes Orca scale the part to make up for it.",
+        "how_shrink": "Use a part with a long, straight side: 50 mm or more; the longer, the more precise the fix. Measure that side with calipers at several points and use the average. If only the holes or the first layer are off, it is not shrinkage: that is tuned in the process profile.",
+        "i_measure_part": "This fix needs no calibration test: measuring a part you already printed with this filament is enough.",
+        "ask_expected": "Size in the model (mm):",
+        "ask_shrink": "Measured size of the part (mm):",
+        "err_ratio": "The sizes differ by more than 20%; check them.",
+        "k_filament_shrink": "Shrinkage (XY)",
+        "btn_keep": "End without restoring",
+        "btn_restore": "Restore original values",
+        "restored": "Original values restored: {values}",
+        "history": "Past calibrations",
+        "btn_reapply": "Apply again",
+    },
+    "pt": {
+        "title": "Calibrador de filamento",
+        "purpose_title": "O que isto corrige",
+        "show_tips": "Mostrar dicas",
+        "how_title": "Como escolher o melhor valor",
+        "purpose_temp": "Encontra a temperatura do bico em que este filamento derrete e adere bem entre camadas. Fria demais: camadas fracas, pontes que caem e subextrusão. Quente demais: fios, vazamento, saliências caídas e detalhes moles; acima do limite do material o plástico se degrada, a peça fica quebradiça e libera mais gases durante a extrusão.",
+        "purpose_mvs": "Mede quanto plástico (mm³/s) o hotend consegue derreter nesta temperatura. O Orca limita a velocidade de impressão a esse valor para que impressões rápidas não tenham subextrusão nem camadas fracas.",
+        "purpose_pa": "Compensa a pressão que se acumula no bico quando o cabeçote acelera e freia. Sem ajuste, os cantos ficam estufados, aparecem falhas logo depois de cada canto e a largura da linha muda com a velocidade.",
+        "purpose_flow": "Ajusta quanto plástico realmente sai em relação ao que o Orca calcula (diâmetro e densidade variam entre marcas e carretéis). Com fluxo alto a superfície superior fica áspera e as peças saem grandes; com fluxo baixo ficam falhas entre linhas e paredes fracas.",
+        "purpose_retraction": "Encontra a menor retração que evita fios e vazamento nos deslocamentos. Mais que o necessário deixa a impressão mais lenta e pode causar entupimentos; menos deixa fios entre as partes.",
+        "how_temp": "Cada bloco da torre foi impresso em uma temperatura (de baixo para cima cai de 5 em 5 °C). Escolha o bloco com pontes limpas, saliência sem cair, superfície uniforme e sem fios. Se vários parecerem bons, escolha o do meio. Opcional: tente quebrar a torre com as mãos; se ela parte fácil em um bloco, essa temperatura está fria demais.",
+        "how_mvs": "Use um paquímetro ou uma régua e meça da mesa até a altura em que a parede começa a falhar: aparecem falhas, a superfície fica fosca ou áspera, ou as camadas se separam. Digite essa altura; o plugin calcula o fluxo e desconta 15 % de margem.",
+        "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se ficar entre dois, escolha o menor.",
+        "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa: passe o dedo e olhe inclinado contra a luz. Sem sulcos nem falhas entre linhas (falta fluxo) e sem cristas nem aspereza (sobra fluxo). Se dois empatarem, escolha o de menor valor.",
+        "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d.",
+        "menu_temp": "Temperatura",
+        "menu_mvs": "Fluxo máximo (Max flowrate)",
+        "menu_pa": "Pressure advance",
+        "menu_flow": "Flow ratio",
+        "menu_retraction": "Retração",
+        "dlg_temp": "Calibração de temperatura",
+        "dlg_mvs": "Teste de velocidade volumétrica máxima",
+        "dlg_pa": "Calibração de PA",
+        "dlg_flow": "Calibração de flow ratio",
+        "dlg_retraction": "Retração",
+        "d_filament_type": "Tipo de filamento",
+        "d_settings": "Configurações",
+        "d_start_temp": "Temp. inicial",
+        "d_end_temp": "Temp. final",
+        "d_temp_step": "Passo de temp.",
+        "d_autoscale": "Escala automática para o bico",
+        "d_start_vol": "Velocidade volumétrica inicial",
+        "d_end_vol": "Velocidade volumétrica final",
+        "d_step": "Passo",
+        "d_extruder_type": "Tipo de extrusora",
+        "d_method": "Método",
+        "d_start_pa": "PA inicial",
+        "d_end_pa": "PA final",
+        "d_pa_step": "Passo de PA",
+        "d_print_numbers": "Imprimir números",
+        "d_top_pattern": "Padrão da superfície superior",
+        "pat_archimedeanchords": "Archimedean Chords",
+        "pat_monotonic": "Monotonic",
+        "d_accels": "Acelerações",
+        "d_speeds": "Velocidades",
+        "empty": "vazio",
+        "empty_hint": "Deixe vazios no Orca os campos vazios.",
+        "d_test_type": "Tipo de teste",
+        "d_start_retr": "Retração inicial",
+        "d_end_retr": "Retração final",
+        "i_dialog": "Deixe o diálogo \u201c{dialog}\u201d assim:",
+        "i_ok": "Clique em OK: o Orca cria um projeto novo com a peça de teste.",
+        "i_print": "Fatie e imprima o teste.",
+        "edit_hint": "Você pode ajustar os valores antes de continuar.",
+        "i_measure": "Examine a peça e marque o resultado abaixo.",
+        "selected": "selecionado",
+        "checked": "marcado",
+        "name_temp": "Temperatura",
+        "name_mvs": "Fluxo máximo",
+        "name_pa": "Pressure advance",
+        "name_flow_yolo": "Flow ratio",
+        "name_flow_pass1": "Flow ratio 1",
+        "name_flow_pass2": "Flow ratio 2",
+        "name_retraction": "Retração",
+        "i_open": "No Orca abra Calibração → {menu}.",
+        "range": "Entre {min} e {max}",
+        "err_empty": "Digite um número.",
+        "err_pick": "Escolha um valor.",
+        "err_range": "Deve estar entre {min} e {max}.",
+        "confirm_reset": "Cancelar a calibração? Os valores que ela já aplicou continuam no filamento, sem salvar. Você pode restaurar os originais.",
+        "btn_cancel": "Cancelar",
+        "working": "Processando…",
+        "choose_brand": "Marca:",
+        "choose_filament": "Filamento:",
+        "choose_level": "Intensidade:",
+        "filament_kind": "Tipo detectado: {kind}",
+        "level_quick": "Rápido (~2 impressões): PA + Fluxo",
+        "level_standard": "Padrão (~5-6): Temp, MVS, PA, Fluxo, Retração",
+        "level_thorough": "Completo (~7-8): Padrão com fluxo em 2 passadas",
+        "resume": "Há uma sessão não terminada para {filament} (passo {n} de {total}).",
+        "btn_resume": "Continuar",
+        "btn_new": "Começar de novo",
+        "btn_start": "Começar",
+        "btn_next": "Próximo",
+        "btn_back": "Voltar",
+        "btn_launch": "Gerar teste automaticamente",
+        "btn_finish": "Aplicar perfil",
+        "step_of": "Passo {n} de {total}",
+        "keep_changes": "Se o Orca perguntar sobre alterações não salvas, escolha mantê-las/transferi-las.",
+        "auto_ready": "Teste gerado e fatiado. Confira a placa e clique em Imprimir.",
+        "auto_failed": "Não foi possível gerar automaticamente; use o menu.",
+        "applied": "{step} aplicado: {values}",
+        "will_save": "Será salvo:",
+        "k_nozzle_temperature": "Temp. do bico",
+        "k_nozzle_temperature_initial_layer": "Temp. da primeira camada",
+        "k_filament_max_volumetric_speed": "Vel. volumétrica máx.",
+        "k_enable_pressure_advance": "Pressure advance ativado",
+        "k_pressure_advance": "Pressure advance",
+        "k_filament_flow_ratio": "Flow ratio",
+        "k_filament_retraction_length": "Retração",
+        "k_filament_cost": "Preço/kg",
+        "k_default_filament_colour": "Cor",
+        "summary": "Resumo da calibração",
+        "col_key": "Ajuste",
+        "col_old": "Antes",
+        "col_new": "Agora",
+        "name_label": "Nome do perfil",
+        "basic_info": "Informações básicas",
+        "b_filament_type": "Tipo",
+        "b_filament_vendor": "Fabricante",
+        "b_filament_soluble": "Material solúvel",
+        "b_filament_is_support": "Material de suporte",
+        "b_filament_change_length": "Comprimento de ramming",
+        "b_default_filament_colour": "Cor padrão",
+        "b_filament_diameter": "Diâmetro",
+        "b_filament_density": "Densidade",
+        "b_filament_shrink": "Contração (XY)",
+        "b_filament_shrinkage_compensation_z": "Contração (Z)",
+        "b_filament_cost": "Preço",
+        "b_temperature_vitrification": "Temperatura de amolecimento",
+        "b_idle_temperature": "Temperatura em espera",
+        "b_nozzle_temperature_range_low": "Temp. do bico recomendada (mín.)",
+        "b_nozzle_temperature_range_high": "Temp. do bico recomendada (máx.)",
+        "vendor_hint": "Escolha um fabricante ou digite um novo.",
+        "basic_hint": "Só é salvo o que você alterar.",
+        "pick": "Escolher…",
+        "clear": "Remover",
+        "save_manual": "Valores aplicados, mas ainda não salvos. No Orca clique em Salvar na seção Filamento e salve como \u201c{name}\u201d; se antes você trocar de filamento ou fechar o Orca, eles se perdem.",
+        "saved": "Perfil salvo como {name}.",
+        "error": "Erro: {msg}",
+        "variant_unknown": "Não foi possível saber qual variante de extrusora a impressora usa (bicos diferentes?). Edite o preset no Orca.",
+        "suffix": "calibrado",
+        "ask_temp": "Temperatura do melhor bloco (°C):",
+        "ask_mvs": "Altura (mm) em que a superfície perde qualidade ou falha:",
+        "ask_pa": "Valor de PA impresso ao lado do padrão mais nítido:",
+        "ask_flow_yolo": "Modificador do bloco mais liso (ex.: -0.02):",
+        "ask_flow_pass1": "Modificador do bloco mais liso (-20 a 20):",
+        "ask_flow_pass2": "Modificador do bloco mais liso (-9 a 0):",
+        "ask_retraction": "Altura (mm) onde começa a primeira seção sem fios:",
+        "level_problem": "Tenho um problema: corrigir só o que falha",
+        "choose_symptoms": "O que dá errado nas suas impressões? Você pode escolher vários.",
+        "sym_stringing": "Fios ou vazamento entre as partes",
+        "sym_extrusion": "Falhas entre linhas ou superfície superior áspera (sobre ou subextrusão)",
+        "sym_corners": "Cantos estufados ou arredondados, ou uma falha logo depois de cada canto",
+        "sym_fast": "Subextrusão só nas partes rápidas",
+        "sym_layers": "Camadas que se separam ou peças que quebram fácil",
+        "sym_size": "A peça sai maior ou menor que o modelo",
+        "err_symptom": "Escolha pelo menos um problema.",
+        "name_shrink": "Tamanho da peça",
+        "purpose_shrink": "Alguns materiais encolhem ao esfriar e as peças saem menores (ou maiores) que o modelo. A contração (XY) do filamento faz o Orca escalar a peça para compensar.",
+        "how_shrink": "Use uma peça com um lado longo e reto: 50 mm ou mais; quanto mais longo, mais precisa a correção. Meça esse lado com um paquímetro em vários pontos e use a média. Se o erro estiver só nos furos ou na primeira camada, não é contração: isso se ajusta no perfil de processo.",
+        "i_measure_part": "Esta correção não precisa de teste de calibração: basta medir uma peça que você já imprimiu com este filamento.",
+        "ask_expected": "Medida no modelo (mm):",
+        "ask_shrink": "Medida real da peça (mm):",
+        "err_ratio": "As medidas diferem mais de 20 %; confira-as.",
+        "k_filament_shrink": "Contração (XY)",
+        "btn_keep": "Encerrar sem restaurar",
+        "btn_restore": "Restaurar valores originais",
+        "restored": "Valores originais restaurados: {values}",
+        "history": "Calibrações anteriores",
+        "btn_reapply": "Aplicar de novo",
     },
 }
 
@@ -645,7 +882,13 @@ def clean(value):
 
 
 def lang_of(code):
-    return "es" if str(code or "").lower().startswith("es") else "en"
+    lang = str(code or "").lower()[:2]
+    return lang if lang in ("es", "pt") else "en"
+
+
+def restore_values(s):
+    """Los valores de antes de la calibración, solo para lo que el wizard cambió."""
+    return {k: s.base[k] for k in s.values if s.base.get(k, "") != ""}
 
 
 READING_UNITS = {"temp": "°C", "mvs": "mm", "retraction": "mm"}
@@ -656,26 +899,14 @@ def step_view(s, tr):
     p = s.params()
     topic = "flow" if s.step.startswith("flow") else s.step
     lo, hi = reading_range(s.step, p)
-    spec = dialog_spec(s.step, p, s.bowden, s.kind)
-    groups = []
-    for g in spec["groups"]:
-        if "radio" in g:
-            groups.append({"label": tr[g["label"]], "radio": g["radio"]})
-        else:
-            groups.append({"label": tr[g["label"]], "rows": [
-                [tr[r[0]], tr[r[1]] if r[3:] == ["choice"] else r[1], *r[2:]] for r in g["rows"]]})
     choices = reading_choices(s.step, p)
     signed = s.step.startswith("flow")
-    return {
+    view = {
         "screen": "step",
         "title": tr[f"name_{s.step}"],
         "progress": tr["step_of"].format(n=s.idx + 1, total=len(s.steps)),
         "steps": [tr[f"name_{x}"] for x in s.steps],
         "current": s.idx,
-        "menu": tr[spec["menu"]],
-        "dialog": tr[spec["title"]],
-        "groups": groups,
-        "checks": [tr[k] for k in spec.get("checks", [])],
         "choices": None if choices is None else [[c, ("+" if signed and c > 0 else "") + fmt(c)] for c in choices],
         "unit": READING_UNITS.get(s.step, ""),
         "purpose": tr[f"purpose_{topic}"],
@@ -686,6 +917,20 @@ def step_view(s, tr):
         "max": hi,
         "can_back": s.idx > 0,
     }
+    if s.step == "shrink":
+        view["measure"] = True      # dos medidas de una pieza en vez de un diálogo de Orca
+        return view
+    spec = dialog_spec(s.step, p, s.bowden, s.kind)
+    groups = []
+    for g in spec["groups"]:
+        if "radio" in g:
+            groups.append({"label": tr[g["label"]], "radio": g["radio"]})
+        else:
+            groups.append({"label": tr[g["label"]], "rows": [
+                [tr[r[0]], tr[r[1]] if r[3:] == ["choice"] else r[1], *r[2:]] for r in g["rows"]]})
+    view.update(menu=tr[spec["menu"]], dialog=tr[spec["title"]], groups=groups,
+                checks=[tr[k] for k in spec.get("checks", [])])
+    return view
 
 
 UNITS = {
@@ -693,6 +938,7 @@ UNITS = {
     "nozzle_temperature_initial_layer": "°C",
     "filament_max_volumetric_speed": "mm³/s",
     "filament_retraction_length": "mm",
+    "filament_shrink": "%",
 }
 
 
@@ -780,28 +1026,41 @@ def _quote(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _in_range(text, lo, hi):
+    """Número (no NaN) dentro de [lo, hi]; None = sin límite. Texto que no es número: ValueError."""
+    x = float(text)
+    return x == x and (lo is None or x >= lo) and (hi is None or x <= hi)
+
+
+def _valid(kind, text, lo, hi):
+    if kind in ("type", "text"):
+        return bool(text)
+    if kind == "color":
+        return not text or bool(COLOR_RE.fullmatch(text))
+    if kind == "bool":
+        return text in ("0", "1")
+    return _in_range(text, lo, hi)
+
+
 def basic_value(key, value):
     """Valor del formulario -> valor serializado para Orca. ValueError si no es válido."""
     kind, _unit, lo, hi = BASIC[key]
     text = str(value if value is not None else "").strip()
-    if kind in ("type", "text"):
-        if not text:
-            raise ValueError(f"{key}: vacío")
-        return _quote(text)
-    if kind == "color":
-        if text and not COLOR_RE.fullmatch(text):
-            raise ValueError(f"{key}: {text}")
-        return _quote(text.upper())
+    if not _valid(kind, text, lo, hi):
+        raise ValueError(f"{key}: {text!r}")
+    if kind in ("type", "text", "color"):
+        return _quote(text.upper() if kind == "color" else text)
     if kind == "bool":
-        if text not in ("0", "1"):
-            raise ValueError(f"{key}: {text}")
         return text
-    x = float(text)
-    if x != x or (lo is not None and x < lo) or (hi is not None and x > hi):
-        raise ValueError(f"{key}: {text}")
     if kind == "int":
-        return str(int(round(x)))
-    return fmt(x) + ("%" if kind == "pct" else "")
+        return str(int(round(float(text))))
+    return fmt(float(text)) + ("%" if kind == "pct" else "")
+
+
+def orca_value(key, value):
+    """Valor calculado -> como lo guarda Orca: los porcentajes llevan su %."""
+    pct = BASIC.get(key, ("",))[0] == "pct"
+    return value + "%" if pct and not value.endswith("%") else value
 
 
 def finish_extras(msg, default_name, base):
@@ -823,7 +1082,7 @@ def finish_extras(msg, default_name, base):
 # ---------------------------------------------------------------------------
 
 PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
-:root{--err:#e5484d;--ok:#30a46c}
+:root{--err:#e5484d;--ok:#30a46c;--warn:#f0892b}
 *{box-sizing:border-box}
 input{accent-color:var(--orca-accent)}
 th{text-align:left;font-size:13px;color:var(--orca-muted);font-weight:600}
@@ -866,7 +1125,13 @@ button{min-height:32px;padding:6px 16px}
 button.secondary{background:transparent;color:var(--orca-fg);border-color:var(--orca-border)}
 button.danger{background:var(--err);border-color:var(--err)}
 .notice{display:flex;gap:8px;align-items:flex-start;margin-top:16px;padding:8px 12px;border-radius:6px;border:1px solid var(--ok)}
-.notice.err{border-color:var(--err)}.notice svg{flex:none;margin-top:2px}
+.notice.err{border-color:var(--err)}
+.notice.warn{border:2px solid var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
+.sym{border:0;padding:0 0 0 12px;margin:4px 0 0}.sym legend{font-weight:600;margin-top:8px}
+.symopt{display:flex;gap:8px;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin-top:4px}
+.hist{list-style:none;margin:0;padding:0 12px 8px}
+.hist li{display:flex;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--orca-border)}
+.hist li div{flex:1;display:flex;flex-direction:column}.notice svg{flex:none;margin-top:2px}
 .confirm{margin-top:16px;padding:12px;border:1px solid var(--err);border-radius:6px}
 table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .color-row{display:flex;gap:12px;align-items:center}
@@ -914,6 +1179,7 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const ICON_OK='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2.5" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 const ICON_ERR='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/></svg>';
+const ICON_WARN='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warn)" stroke-width="2.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>';
 function send(action,extra){
   if(busy)return;               // evita doble envío (doble clic en Siguiente)
   busy=true;
@@ -949,13 +1215,28 @@ function viewStart(m){
   h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
   h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil"></select></div>`;
   h+=`<fieldset class="field" style="border:0;padding:0;margin-top:16px"><legend style="font-weight:600">${esc(T.choose_level)}</legend>`;
-  for(const l of ["quick","standard","thorough"])
-    h+=`<label class="level"><input type="radio" name="lvl" value="${l}" ${l==="standard"?"checked":""}><span>${esc(T["level_"+l])}</span></label>`;
-  h+=`</fieldset><div class="actions"><div class="end"><button onclick="send('start',{filament:$('fil').value,level:document.querySelector('input[name=lvl]:checked').value})">${esc(T.btn_start)}</button></div></div>`;
+  for(const l of ["quick","standard","thorough","problem"])
+    h+=`<label class="level"><input type="radio" name="lvl" value="${l}" ${l==="standard"?"checked":""} onchange="toggleSym()"><span>${esc(T["level_"+l])}</span></label>`;
+  h+=`<fieldset id="sym" class="sym" hidden><legend>${esc(T.choose_symptoms)}</legend>`;
+  h+=m.symptoms.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="sym" value="${esc(k)}" aria-describedby="sym-err"><span>${esc(l)}</span></label>`).join("");
+  h+=`<p class="error" id="sym-err" aria-live="polite"></p></fieldset>`;
+  h+=`</fieldset><div class="actions"><div class="end"><button onclick="startRun()">${esc(T.btn_start)}</button></div></div>`;
+  if(m.history.length){
+    h+=`<details class="tip history"><summary>${ICON_INFO}<span>${esc(T.history)} (${m.history.length})</span>${CHEVRON}</summary><ul class="hist">`;
+    h+=m.history.map((r,i)=>`<li><div><b>${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><button class="secondary" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button></li>`).join("");
+    h+=`</ul></details>`;
+  }
   return h;
 }
+const level=()=>document.querySelector('input[name=lvl]:checked').value;
+function toggleSym(){$("sym").hidden=level()!=="problem";}
+function startRun(){
+  const sym=[...document.querySelectorAll('input[name=sym]:checked')].map(i=>i.value);
+  if(level()==="problem"&&!sym.length){$("sym-err").textContent=T.err_symptom;document.querySelector('input[name=sym]').focus();return;}
+  send('start',{filament:$('fil').value,level:level(),symptoms:sym});
+}
 function viewResume(m){
-  return header()+`<div class="card"><p>${esc(m.text)}</p></div><div class="actions"><button class="secondary" onclick="send('reset')">${esc(T.btn_new)}</button><div class="end"><button onclick="send('resume')">${esc(T.btn_resume)}</button></div></div>`;
+  return header()+`<div class="card"><p>${esc(m.text)}</p></div><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_new)}</button><div class="end"><button onclick="send('resume')">${esc(T.btn_resume)}</button></div></div><div id="confirm"></div>`;
 }
 function viewDialog(m){
   let h=`<div class="dlg" aria-label="${esc(m.dialog)}"><div class="dlg-title">${esc(m.dialog)}</div>`;
@@ -977,18 +1258,24 @@ function viewStep(m){
   let h=header(m.progress+" · "+m.title,true);
   h+=`<ol class="stepper" aria-label="${esc(m.progress)}">`+m.steps.map((s,i)=>`<li class="${i<m.current?"done":i===m.current?"cur":""}" title="${esc(s)}" ${i===m.current?'aria-current="step"':""}><span class="sr">${esc(s)}</span></li>`).join("")+`</ol>`;
   h+=tip("purpose",ICON_INFO,T.purpose_title,m.purpose);
-  h+=`<section class="card"><ol class="howto"><li>${esc(T.i_open.replace("{menu}",m.menu))}</li>`;
-  h+=`<li>${esc(T.i_dialog.replace("{dialog}",m.dialog))}${viewDialog(m)}</li>`;
-  h+=`<li><b>${esc(T.i_ok)}</b></li><li>${esc(T.i_print)}</li><li>${esc(T.i_measure)}</li></ol><p class="help">${esc(T.keep_changes)}</p>`;
-  if(m.can_launch)h+=`<button class="secondary" onclick="send('launch')">${esc(T.btn_launch)}</button>`;
-  h+=`</section>`+tip("how",ICON_HELP,T.how_title,m.how);
-  if(m.choices){
-    h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="r-err"><legend style="font-weight:600;margin-bottom:4px">${esc(m.ask)}</legend><div class="chips">`;
-    h+=m.choices.map(c=>`<label class="chip"><input type="radio" name="r" value="${c[0]}"><span>${esc(c[1])}${m.unit?" "+esc(m.unit):""}</span></label>`).join("");
-    h+=`</div><p class="error" id="r-err" aria-live="polite"></p></fieldset>`;
+  if(m.measure){
+    h+=`<section class="card"><p style="margin:0">${esc(T.i_measure_part)}</p></section>`+tip("how",ICON_HELP,T.how_title,m.how);
+    h+=`<div class="field"><label for="e">${esc(T.ask_expected)}</label><input id="e" type="number" step="any" min="0" inputmode="decimal"></div>`;
+    h+=`<div class="field"><label for="r">${esc(m.ask)}</label><input id="r" type="number" step="any" min="0" inputmode="decimal" aria-describedby="r-err"><p class="error" id="r-err" aria-live="polite"></p></div>`;
   }else{
-    h+=`<div class="field"><label for="r">${esc(m.ask)}</label><input id="r" type="number" step="any" inputmode="decimal" min="${m.min}" max="${m.max}" aria-describedby="r-help r-err">`;
-    h+=`<p class="help" id="r-help">${esc(m.range)}</p><p class="error" id="r-err" aria-live="polite"></p></div>`;
+    h+=`<section class="card"><ol class="howto"><li>${esc(T.i_open.replace("{menu}",m.menu))}</li>`;
+    h+=`<li>${esc(T.i_dialog.replace("{dialog}",m.dialog))}${viewDialog(m)}</li>`;
+    h+=`<li><b>${esc(T.i_ok)}</b></li><li>${esc(T.i_print)}</li><li>${esc(T.i_measure)}</li></ol><p class="help">${esc(T.keep_changes)}</p>`;
+    if(m.can_launch)h+=`<button class="secondary" onclick="send('launch')">${esc(T.btn_launch)}</button>`;
+    h+=`</section>`+tip("how",ICON_HELP,T.how_title,m.how);
+    if(m.choices){
+      h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="r-err"><legend style="font-weight:600;margin-bottom:4px">${esc(m.ask)}</legend><div class="chips">`;
+      h+=m.choices.map(c=>`<label class="chip"><input type="radio" name="r" value="${c[0]}"><span>${esc(c[1])}${m.unit?" "+esc(m.unit):""}</span></label>`).join("");
+      h+=`</div><p class="error" id="r-err" aria-live="polite"></p></fieldset>`;
+    }else{
+      h+=`<div class="field"><label for="r">${esc(m.ask)}</label><input id="r" type="number" step="any" inputmode="decimal" min="${m.min}" max="${m.max}" aria-describedby="r-help r-err">`;
+      h+=`<p class="help" id="r-help">${esc(m.range)}</p><p class="error" id="r-err" aria-live="polite"></p></div>`;
+    }
   }
   h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
@@ -996,6 +1283,7 @@ function viewStep(m){
   return h;
 }
 function readingValue(){
+  if(last.measure){const e=parseFloat($("e").value),r=parseFloat($("r").value);return e>0&&r>0?String(100*r/e):"";}
   if(last.choices){const c=document.querySelector('input[name=r]:checked');return c?c.value:"";}
   return $("r").value.trim();
 }
@@ -1008,7 +1296,7 @@ function validReading(show){
   const m=last,v=readingValue(),err=$("r-err");
   let msg="";
   if(v===""||isNaN(parseFloat(v)))msg=m.choices?T.err_pick:T.err_empty;
-  else if(parseFloat(v)<m.min-1e-9||parseFloat(v)>m.max+1e-9)msg=T.err_range.replace("{min}",m.min).replace("{max}",m.max);
+  else if(parseFloat(v)<m.min-1e-9||parseFloat(v)>m.max+1e-9)msg=m.measure?T.err_ratio:T.err_range.replace("{min}",m.min).replace("{max}",m.max);
   if(show||v!==""){if(!m.choices)$("r").setAttribute("aria-invalid",msg?"true":"false");err.textContent=msg;}
   return !msg;
 }
@@ -1028,7 +1316,7 @@ function submitReading(){
   else (last.choices?document.querySelector('input[name=r]'):$("r")).focus();
 }
 function askCancel(){
-  $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="$('confirm').innerHTML=''">${esc(T.btn_back)}</button><div class="end"><button class="danger" onclick="send('reset')">${esc(T.btn_new)}</button></div></div></div>`;
+  $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="$('confirm').innerHTML=''">${esc(T.btn_back)}</button><div class="end"><button class="secondary" onclick="send('reset')">${esc(T.btn_keep)}</button><button onclick="send('restore')">${esc(T.btn_restore)}</button></div></div></div>`;
   $("no").focus();
 }
 function viewSummary(m){
@@ -1052,7 +1340,7 @@ function viewSummary(m){
     h+=`<p class="error full" id="${id}-err" aria-live="polite"></p></div>`;
     if(kind==="color")COLOR0=v;
   }
-  h+=`</fieldset><div class="actions"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><div class="end"><button onclick="finish()">${esc(T.btn_finish)}</button></div></div>`;
+  h+=`</fieldset><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button><div class="end"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><button onclick="finish()">${esc(T.btn_finish)}</button></div></div><div id="confirm"></div>`;
   return h;
 }
 // Como el editor de filamento de Orca: "Pick…" si no hay color.
@@ -1086,7 +1374,8 @@ function finish(){
   if(b)send("finish",{name:$("pname").value,basic:b});
 }
 function viewDone(m){
-  return header()+`<div class="notice" role="status">${ICON_OK}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
+  const kind=m.error?"err":m.warn?"warn":"",icon=m.error?ICON_ERR:m.warn?ICON_WARN:ICON_OK;
+  return header()+`<div class="notice ${kind}" role="${kind?"alert":"status"}">${icon}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
 }
 const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone};
 function render(m){
@@ -1104,9 +1393,9 @@ function render(m){
   if(m.screen==="start")fillFil(m.filament);
   if(m.screen==="summary")pickColor(COLOR0);
   if(m.screen==="step"){
-    const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r");
+    const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r,#e");
     inputs.forEach(i=>{i.addEventListener(m.choices?"change":"input",()=>{validReading(false);preview();});i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();});});
-    if(!m.choices){$("r").focus();return;}
+    if(!m.choices){$(m.measure?"e":"r").focus();return;}
   }
   const h1=document.querySelector("h1");if(h1)h1.focus({preventScroll:true});
 }
@@ -1182,6 +1471,27 @@ if orca is not None:
 
         def _clear(self):
             self._session_file().unlink(missing_ok=True)
+
+        def _history_file(self):
+            return Path(orca.host.plugin.storage()) / "history.json"
+
+        def _history(self):
+            """Calibraciones terminadas, la más reciente primero. Archivo dañado -> vacío."""
+            try:
+                data = json.loads(self._history_file().read_text())
+            except (OSError, ValueError):
+                return []
+            return data if isinstance(data, list) else []
+
+        def _remember(self, s, name):
+            try:
+                printer = orca.host.preset_bundle().current_printer_preset().name
+            except Exception:
+                printer = ""
+            entry = {"date": date.today().isoformat(), "filament": s.filament, "name": name,
+                     "printer": printer, "values": s.values}
+            # ponytail: tope fijo; si alguien necesita más, paginar.
+            self._history_file().write_text(json.dumps([entry, *self._history()][:HISTORY_MAX]))
 
         def on_message(self, msg):
             # Hilo de UI: único sitio donde app_info() es válido. El trabajo va a un hilo propio
@@ -1262,11 +1572,12 @@ if orca is not None:
             vendor = next((v for v, names in cat.items() if current in names), next(iter(cat), ""))
             return cat, vendor, current
 
-        def _apply(self, s, values, tr):
-            preset, i = self._variant(s.slot, tr)
+        def _apply(self, slot, values, tr):
+            preset, i = self._variant(slot, tr)
             # Serializar todo antes de abrir la transacción: un error no deja nada a medias.
-            values = {k: variant_set(preset.config_value(k), i, v) if k in KEYS else v for k, v in values.items()}
-            tx = orca.host.preset.filament.begin_update(s.slot, "")
+            values = {k: variant_set(preset.config_value(k), i, v) if k in KEYS else orca_value(k, v)
+                      for k, v in values.items()}
+            tx = orca.host.preset.filament.begin_update(slot, "")
             for key, value in values.items():
                 tx.set(key, value)
             tx.commit()
@@ -1278,29 +1589,34 @@ if orca is not None:
                 rows = [[tr.get(f"k_{k}", k), f"{cur.get(k, '-')} {UNITS.get(k, '')}".strip(),
                          f"{v} {UNITS.get(k, '')}".strip()]
                         for k, v in s.values.items() if k != "enable_pressure_advance"]
-                basic = [[k, tr[f"b_{k}"], kind, cur.get(k, ""), unit, lo, hi]
+                now = s.current()      # el formulario parte de lo calibrado (p. ej. la contracción)
+                basic = [[k, tr[f"b_{k}"], kind, now.get(k, ""), unit, lo, hi]
                          for k, kind, unit, lo, hi in BASIC_FIELDS]
                 self._post({"screen": "summary", "rows": rows, "name": profile_name(s, tr), "basic": basic,
                             "types": MATERIAL_TYPES, "vendors": list(self._catalog()[0]),
                             "notice": notice, "error": error})
                 return
             view = step_view(s, tr)
-            view.update(can_launch=_tools() is not None, notice=notice, error=error)
+            view.update(can_launch=_tools() is not None and "measure" not in view, notice=notice, error=error)
             self._post(view)
 
-        def _show_start(self, tr):
+        def _show_start(self, tr, notice=None):
             s = self._load()
             if s is not None:
                 self._post({"screen": "resume", "text": tr["resume"].format(
                     filament=s.filament, n=min(s.idx + 1, len(s.steps)), total=len(s.steps))})
                 return
             cat, vendor, current = self._catalog()
-            self._post({"screen": "start", "catalog": cat, "vendor": vendor, "filament": current})
+            history = [[h.get("date", ""), h.get("name", ""), h.get("printer", ""), describe(h.get("values", {}), tr)]
+                       for h in self._history()]
+            self._post({"screen": "start", "catalog": cat, "vendor": vendor, "filament": current,
+                        "symptoms": [[k, tr[f"sym_{k}"]] for k in SYMPTOMS], "history": history,
+                        "notice": notice, "error": False})
 
         # Qué sesión exige cada acción: None = ninguna, "any" = alguna,
         # "active" = sin terminar, "done" = terminada. Lo demás -> pantalla de inicio.
-        NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None,
-                 "resume": "any", "back": "any",
+        NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
+                 "resume": "any", "back": "any", "restore": "any",
                  "preview": "active", "launch": "active", "reading": "active", "finish": "done"}
         SILENT = ("preview", "set_tips")  # la página no espera respuesta
 
@@ -1327,10 +1643,12 @@ if orca is not None:
             self._show_start(tr)
 
         def _do_start(self, msg, s, tr):
+            level = msg["level"]
+            steps = steps_for(msg.get("symptoms")) if level == "problem" else []   # valida antes de tocar Orca
             # begin_update con nombre selecciona ese filamento en el slot 1 (flujo normal de la UI).
             orca.host.preset.filament.begin_update(1, msg["filament"])
             name, base, bowden, kind = self._read_filament(tr)
-            s = Session(filament=name, slot=1, level=msg["level"], bowden=bowden, base=base, kind=kind)
+            s = Session(filament=name, slot=1, level=level, bowden=bowden, base=base, kind=kind, steps=steps)
             self._save(s)
             self._show_step(s, tr, tr["filament_kind"].format(kind=f"{name} → {kind}"))
 
@@ -1358,24 +1676,45 @@ if orca is not None:
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
             result = s.record(float(msg.get("value")), msg.get("overrides"))
             # Aplicar ya: la siguiente prueba debe usar el valor nuevo (p. ej. temperatura antes de MVS).
-            self._apply(s, result, tr)
+            self._apply(s.slot, result, tr)
             self._save(s)
             self._show_step(s, tr, tr["applied"].format(
                 step=tr[f"name_{s.steps[s.idx - 1]}"], values=describe(result, tr)))
 
         def _do_finish(self, msg, s, tr):
-            name, extras = finish_extras(msg, profile_name(s, tr), s.base)
+            name, extras = finish_extras(msg, profile_name(s, tr), s.current())
             # Reaplicar todo: una prueba pudo crear un proyecto nuevo y descartarlo.
-            self._apply(s, {**s.values, **extras}, tr)
-            text = tr["save_manual"].format(name=name)
+            self._apply(s.slot, {**s.values, **extras}, tr)
+            self._remember(s, name)
+            self._clear()
+            self._done_saving(s.slot, name, tr)
+
+        def _do_restore(self, msg, s, tr):
+            values = restore_values(s)
+            if values:
+                self._apply(s.slot, values, tr)
+            self._clear()
+            self._show_start(tr, tr["restored"].format(values=describe(values, tr)) if values else None)
+
+        def _do_reapply(self, msg, s, tr):
+            if s is not None:               # hay una calibración abierta: no mezclar
+                self._show_start(tr)
+                return
+            entry = self._history()[int(msg["index"])]
+            orca.host.preset.filament.begin_update(1, entry["filament"])
+            self._apply(1, entry["values"], tr)
+            self._done_saving(1, entry["name"], tr)
+
+        def _done_saving(self, slot, name, tr):
+            """Guarda con tools si existen; si no, avisa bien visible que falta guardar."""
             if _tools() is not None:
                 try:
-                    _call_tool("preset_save", {"type": "filament", "name": name, "filament_slot": s.slot})
-                    text = tr["saved"].format(name=name)
+                    _call_tool("preset_save", {"type": "filament", "name": name, "filament_slot": slot})
+                    self._post({"screen": "done", "text": tr["saved"].format(name=name), "warn": False})
+                    return
                 except Exception:
                     pass
-            self._clear()
-            self._post({"screen": "done", "text": text})
+            self._post({"screen": "done", "text": tr["save_manual"].format(name=name), "warn": True})
 
         def _auto_launch(self, s):
             """Solo con orca.host.tools (master/2.6+). False ante cualquier fallo."""
@@ -1399,7 +1738,7 @@ if orca is not None:
                 if s is not None and msg.get("action") != "ready":
                     self._show_step(s, tr, tr["error"].format(msg=e), True)
                 else:
-                    self._post({"screen": "done", "text": tr["error"].format(msg=e)})
+                    self._post({"screen": "done", "text": tr["error"].format(msg=e), "error": True})
 
 
     @orca.plugin

@@ -1,6 +1,7 @@
 name: release
 
-# Publicar: subir `version` en la cabecera del plugin, commit, `git tag vX.Y.Z`, `git push --tags`.
+# Publicar: subir `version` en la cabecera del plugin, escribir su sección en CHANGELOG.md, commit,
+# push de main y, en un push aparte, `git tag vX.Y.Z && git push origin vX.Y.Z`.
 on:
   push:
     tags: ["v*"]
@@ -8,6 +9,7 @@ on:
 
 permissions:
   contents: write   # crear el release
+  id-token: write   # token OIDC para publicar en OrcaCloud, sin secretos
 
 jobs:
   release:
@@ -29,19 +31,19 @@ jobs:
             exit 1
           fi
 
-      - name: Changelog from commits
+      - name: Release notes
         run: |
+          # La sección de esta versión en CHANGELOG.md; si no existe, los commits desde el tag anterior.
+          sh .github/release-notes.sh > notes.md || true
           prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
-          range="${prev:+$prev..}$GITHUB_REF_NAME"
-          {
-            echo "## Changes"
-            echo
-            git log --no-merges --pretty='- %s (%h)' "$range"
-            if [ -n "$prev" ]; then
-              echo
-              echo "**Full changelog:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME"
-            fi
-          } > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::warning::CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}; using the commit list"
+            git log --no-merges --pretty='- %s (%h)' "${prev:+$prev..}$GITHUB_REF_NAME" > notes.md
+          fi
+          if [ -n "$prev" ]; then
+            printf '\n**Full changelog:** %s/%s/compare/%s...%s\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$prev" "$GITHUB_REF_NAME" >> notes.md
+          fi
           cat notes.md
 
       - name: Create release
@@ -50,3 +52,19 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" filament_calibrator_any.py \
             --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+
+      - name: Publish to OrcaCloud
+        env:
+          PUBLISH_URL: https://api.orcaslicer.com/api/v1/plugin-publish/plugins/3cdcde0d-d213-4938-8548-22341094aaa1/releases
+        run: |
+          token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)
+          metadata=$(jq -n --arg v "${GITHUB_REF_NAME#v}" --rawfile c notes.md '{version: $v, changelog: $c[:4000]}')
+          status=$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $token" \
+            --form-string "metadata=$metadata" -F "files=@filament_calibrator_any.py" "$PUBLISH_URL")
+          # Solo el estado: los logs de un repo público son públicos.
+          if [ "$status" != 201 ]; then
+            echo "::error::OrcaCloud returned $status: $(jq -r '.error // empty' response.json)"
+            exit 1
+          fi
+          echo "Published ${GITHUB_REF_NAME#v} to OrcaCloud"

@@ -4,7 +4,7 @@
 
 Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you through the calibration tests, turns what you read off each print into profile values, and writes them into the filament profile.
 
-The UI is in English or Spanish, following Orca's language.
+The UI is in English, Spanish or Brazilian Portuguese, following Orca's language.
 
 ## Demo
 
@@ -29,15 +29,19 @@ The UI is in English or Spanish, following Orca's language.
 
 The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
 
-1. **Pick the filament** (brand → filament) and how thorough to be.
+1. **Pick the filament** (brand → filament) and how thorough to be, or tell it what goes wrong in your prints (see [I have a problem](#i-have-a-problem)).
 2. **Run each test.** For every step the wizard shows:
    - what the test corrects and how to pick the best value (collapsible tips);
    - a copy of Orca's calibration dialog with the exact values to enter, tuned to the filament type. For example, PLA Silk gets a lower max-flow range and TPU a wider PA range.
 3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature.
 4. **Values are applied right away,** so the next test prints with them.
-5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it.
+5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it. Until it is saved, an orange box reminds you that the values are only applied.
 
 Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later.
+
+**Changed your mind?** *Cancel* offers **Restore original values**: it puts back the values the filament had before the calibration, for every setting the wizard changed.
+
+**Past calibrations** are listed on the start screen with their date, printer and values. **Apply again** selects that filament and writes those values back, for example after a profile was overwritten.
 
 ### Levels
 
@@ -49,9 +53,24 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 
 If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure advance test once.
 
+### I have a problem
+
+Pick one or more symptoms and the wizard runs only the tests that fix them, in the usual order:
+
+| Symptom | Tests |
+|---|---|
+| Strings or oozing between parts | Temperature, Retraction |
+| Gaps between lines or a rough top surface | Flow ratio (YOLO) |
+| Bulging or rounded corners, gaps after corners | Pressure advance |
+| Under-extrusion only in fast sections | Max volumetric speed |
+| Layers splitting or brittle parts | Temperature |
+| Part bigger or smaller than the model | Part size: no test print; measure a part you already printed |
+
+Only filament settings are covered. Holes, elephant's foot, cooling and similar problems belong to the process profile.
+
 ### Profile settings written
 
-`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched.
+`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`, and `filament_shrink` from *Part size*. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched.
 
 ### How values are computed
 
@@ -63,6 +82,7 @@ If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure
 | Flow ratio YOLO | `current + modifier` |
 | Flow ratio 2-pass | `current × (100 + modifier) / 100` |
 | Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower |
+| Part size | `current shrinkage × measured / model size`, kept within Orca's 50–150% |
 
 ## Requirements
 
@@ -124,14 +144,15 @@ CI runs the tests and checks the page's JavaScript syntax on every push and pull
 ### Releasing
 
 1. Bump `version` in the header of `filament_calibrator_any.py`.
-2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+2. Add a `## 0.2.0` section to [CHANGELOG.md](CHANGELOG.md) with what changed.
+3. Commit and push `main`, then push the tag in a separate push: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The release workflow checks that the tag matches the plugin version, runs the tests, builds the release notes from the commits since the previous tag, and attaches `filament_calibrator_any.py` to the GitHub release.
+The release workflow checks that the tag matches the plugin version, runs the tests, takes the release notes from that version's section of the changelog (or, if there is none, from the commits since the previous tag), and attaches `filament_calibrator_any.py` to the GitHub release. It then publishes the same file and notes as a new version on the OrcaCloud plugin hub, through the repository connection set up in the hub (*Edit plugin → GitHub publishing*); no secrets are needed. The tag must be higher than the version already on the hub.
 
 ## Limitations
 
 - In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
-- The Spanish dialog labels are translations; your Orca may word them slightly differently.
+- The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
 - Not affiliated with the OrcaSlicer project.
 

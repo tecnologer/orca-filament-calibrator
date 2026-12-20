@@ -15,7 +15,7 @@ from datetime import date
 
 class FakePreset:
     def __init__(self, label, cfg, visible=True, compatible=True, default=False):
-        self._label, self.cfg = label, cfg
+        self._label, self.cfg, self.name = label, cfg, label
         self.is_visible, self.is_compatible, self.is_default = visible, compatible, default
 
     def label(self):
@@ -35,7 +35,7 @@ class FakeOrca:
                                                 "nozzle_temperature": "220,225", "nozzle_temperature_initial_layer": "225,230",
                                                 "filament_flow_ratio": "0.98,0.95",
                                                 "filament_cost": "25", "default_filament_colour": '"#FF0000"',
-                                                "filament_shrink": "100%,100%", "filament_soluble": "0"}),
+                                                "filament_shrink": "100%", "filament_soluble": "0"}),
             FakePreset("Generic PETG @K1", {"filament_vendor": "Generic", "filament_type": "PETG",
                                             "nozzle_temperature": "240", "filament_flow_ratio": "1"}),
             FakePreset("Hidden PLA", {"filament_vendor": "Conjure"}, visible=False),
@@ -94,6 +94,8 @@ def _install_fake_orca():
 
     def full_config_value(key):
         if key == "extruder_type":
+            if isinstance(FAKE.extruder, Exception):
+                raise FAKE.extruder
             return FAKE.extruder
         return FAKE.preset(FAKE.current).config_value(key)
 
@@ -107,7 +109,7 @@ def _install_fake_orca():
     bundle = types.SimpleNamespace(
         full_config_value=full_config_value,
         current_filament_preset_names=lambda: [FAKE.current],
-        current_filament_presets=lambda: [FAKE.preset(FAKE.current)],
+        current_filament_presets=lambda: [FAKE.preset(FAKE.current), FAKE.preset("Hidden PLA")],  # slots 1 y 2
         current_printer_preset=lambda: FAKE.printer,
         filaments=Filaments())
     orca.host = types.SimpleNamespace(
@@ -124,7 +126,7 @@ def _install_fake_orca():
 
 _install_fake_orca()
 
-from filament_calibrator_any import (I18N, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
+from filament_calibrator_any import (I18N, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      first_float, reading_choices, step_params,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
@@ -241,7 +243,11 @@ def check_extras():
         {"default_filament_colour": '"#00FF00"'}
     assert finish_extras({"basic": {**same, "default_filament_colour": ""}}, "D", {**base, "default_filament_colour": "#FF0000"})[1] == \
         {"default_filament_colour": '""'}                                  # Quitar = sin color, como Orca
+    assert finish_extras({"basic": {**same, "filament_shrink": "50", "idle_temperature": "0.4"}}, "D", base)[1] == \
+        {"filament_shrink": "50%", "idle_temperature": "0"}               # límites incluidos; 0.4 °C redondea a 0
+    assert finish_extras({"basic": {**same, "filament_shrink": "150"}}, "D", base)[1] == {"filament_shrink": "150%"}
     for bad in ({"filament_cost": "-1"}, {"filament_cost": "abc"}, {"filament_shrink": "40"}, {"filament_shrink": "151"},
+                {"filament_cost": ""}, {"filament_soluble": " "},
                 {"default_filament_colour": "red"}, {"filament_vendor": " "}, {"filament_type": ""},
                 {"filament_soluble": "yes"}, {"idle_temperature": "nan"}):
         try:
@@ -331,8 +337,54 @@ def check_overrides():
     assert s.steps[4] == "pa" and s.values["filament_flow_ratio"] == "0.95"
 
 
+def check_problem():
+    assert steps_for(["corners", "stringing"]) == ["temp", "pa", "retraction"]
+    assert steps_for(["layers", "stringing"]) == ["temp", "retraction"]          # sin repetir
+    assert steps_for(["size"]) == ["shrink"]
+    assert steps_for(list(SYMPTOMS)) == ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink"]  # todos
+    for bad in ([], None, ["nope"]):
+        try:
+            steps_for(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    s = Session(filament="X", slot=1, level="problem", bowden=False, base={"filament_flow_ratio": "1"},
+                steps=steps_for(["extrusion"]))
+    s.record(-0.05)                                     # Δ grande: en modo problema no se añade PA
+    assert s.done and s.steps == ["flow_yolo"]
+
+
+def check_shrink():
+    p = step_params("shrink", False, {})
+    assert compute("shrink", 99, {"filament_shrink": "100"}, p) == {"filament_shrink": "99"}
+    assert compute("shrink", 101, {"filament_shrink": "98"}, p) == {"filament_shrink": "98.98"}
+    assert compute("shrink", 99.5, {}, p) == {"filament_shrink": "99.5"}                 # sin valor: 100 %
+    assert compute("shrink", 80, {"filament_shrink": "60"}, p) == {"filament_shrink": "50"}  # mínimo de Orca
+    try:
+        compute("shrink", 70, {}, p)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("70 % fuera de rango")
+    v = step_view(Session(filament="X", slot=1, level="problem", bowden=False, base={}, steps=["shrink"]), I18N["en"])
+    assert v["measure"] is True and v["choices"] is None and "dialog" not in v
+    assert (v["min"], v["max"]) == (80, 120) and v["title"] == I18N["en"]["name_shrink"]
+
+
+def check_restore():
+    s = Session(filament="X", slot=1, level="quick", bowden=False,
+                base={"pressure_advance": "0.02", "enable_pressure_advance": "0", "filament_flow_ratio": ""})
+    assert restore_values(s) == {}
+    s.record(0.04)
+    assert restore_values(s) == {"enable_pressure_advance": "0", "pressure_advance": "0.02"}
+    s.values["filament_flow_ratio"] = "0.95"            # sin valor original: no hay qué restaurar
+    assert "filament_flow_ratio" not in restore_values(s)
+
+
 def check_i18n():
-    assert I18N["es"].keys() == I18N["en"].keys()
+    for lang in I18N:
+        assert I18N[lang].keys() == I18N["en"].keys(), (lang, I18N[lang].keys() ^ I18N["en"].keys())
+    assert [lang_of(c) for c in ("es_MX", "pt_BR", "pt", "en_US", "de_DE", None)] == ["es", "pt", "pt", "en", "en", "en"]
     assert first_float("0.98;0.98") == 0.98 and first_float(["1.02"]) == 1.02 and first_float("") == 0.0
 
 
@@ -357,7 +409,9 @@ def check_wizard_start():
     assert i18n["lang"] == "es" and i18n["tips"] is True and i18n["t"] is I18N["es"]
     assert start["catalog"] == {"Conjure": ["Conjure PLA Silk @K1"], "Generic": ["Generic PETG @K1"]}
     assert (start["vendor"], start["filament"]) == ("Conjure", "Conjure PLA Silk @K1")
+    assert start["symptoms"] == [[k, I18N["es"]["sym_" + k]] for k in SYMPTOMS] and start["history"] == []
     assert talk({"action": "ready"}, language="en_US")[0]["lang"] == "en"
+    assert talk({"action": "ready"}, language="pt_BR")[0]["t"] is I18N["pt"]
 
 
 def check_wizard_flow():
@@ -368,7 +422,7 @@ def check_wizard_flow():
                  {"action": "reading", "value": 0.04, "overrides": {}})
     assert (FAKE.current, FAKE.selected_slot) == ("Generic PETG @K1", 1)  # start seleccionó el filamento en el slot 1
     step, ok_preview, bad_preview, after = posts
-    assert step["screen"] == "step" and step["title"] == I18N["es"]["name_pa"]
+    assert step["screen"] == "step" and step["title"] == I18N["es"]["name_pa"] and step["can_launch"] is False  # sin tools
     assert "PETG" in step["notice"]
     assert ok_preview == {"screen": "preview", "fields": [["pressure_advance", I18N["es"]["k_pressure_advance"], "0.04", ""]]}
     assert bad_preview == {"screen": "preview", "fields": []}       # fuera de rango: sin campos
@@ -397,7 +451,7 @@ def check_wizard_flow():
     form = {r[0]: r[3] for r in summary["basic"]}
     done, = talk({"action": "finish", "name": "Mi PETG", "basic": {
         **form, "filament_vendor": "Marca Nueva", "filament_cost": "300", "default_filament_colour": "#00ff00"}})
-    assert done["screen"] == "done" and "Mi PETG" in done["text"]
+    assert done["screen"] == "done" and "Mi PETG" in done["text"] and done["warn"] is True   # sin guardar: aviso
     assert FAKE.commits == [(1, {"pressure_advance": "0.05", "enable_pressure_advance": "1", "filament_flow_ratio": "0.98",
                                  "filament_vendor": '"Marca Nueva"', "filament_cost": "300",
                                  "default_filament_colour": '"#00FF00"'})]
@@ -430,6 +484,7 @@ def check_variants():
     assert variant_index(TWO_VARIANTS, '"Direct Drive Standard"') == 0
     assert variant_index('"Direct Drive Standard"', '"Bowden Standard"') == 0      # una sola variante
     assert variant_index(None, None) == 0
+    assert variant_index('"A";"B"', "B") == 1                                      # sin comillas también
     assert variant_index(TWO_VARIANTS, '"Bowden Standard"') is None                # la activa no está
     assert variant_index(TWO_VARIANTS, '"Direct Drive High Flow";"Direct Drive High Flow"') == 1
     assert variant_index(TWO_VARIANTS, '"Direct Drive Standard";"Direct Drive High Flow"') is None
@@ -465,6 +520,56 @@ def check_tab_icon():
     assert icon.is_absolute() and icon.suffix == ".svg" and icon.parent == Path(FAKE.storage)
     assert icon.read_text() == TAB_ICON and "clipPath" not in TAB_ICON     # nanosvg no soporta clipPath
     assert FilamentWizard().get_icon() == str(icon)                        # idempotente
+    icon.write_text("<svg/>")                                              # icono de una versión anterior
+    FilamentWizard().get_icon()
+    assert icon.read_text() == TAB_ICON
+
+
+def check_wizard_problem():
+    FAKE.reset()
+    err, = talk({"action": "start", "filament": "Generic PETG @K1", "level": "problem", "symptoms": []})
+    assert err["error"] is True and FAKE.current == "Conjure PLA Silk @K1"      # nada cambió
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["size"]})
+    assert step["measure"] is True and step["can_launch"] is False
+    assert step["progress"] == I18N["es"]["step_of"].format(n=1, total=1)
+    assert screens(talk({"action": "reapply", "index": 0})) == ["resume"]       # con sesión abierta no reaplica
+    summary, = talk({"action": "reading", "value": 99, "overrides": {}})
+    assert FAKE.commits == [(1, {"filament_shrink": "99%"})]                     # Orca guarda el porcentaje
+    assert summary["rows"] == [[I18N["es"]["k_filament_shrink"], "100 %", "99 %"]]
+    form = {r[0]: r[3] for r in summary["basic"]}
+    assert form["filament_shrink"] == "99"                                       # el formulario ve el valor nuevo
+    FAKE.commits = []
+    talk({"action": "finish", "name": "PLA chico", "basic": form})
+    assert FAKE.commits == [(1, {"filament_shrink": "99%"})]                     # formulario sin cambios: nada extra
+
+    _, start = talk({"action": "ready"})
+    shrink = I18N["es"]["k_filament_shrink"] + " 99 %"
+    assert start["history"] == [[date.today().isoformat(), "PLA chico", "K1", shrink]]
+    begin = sys.modules["orca"].host.preset.filament.begin_update
+    begin(1, "Generic PETG @K1")
+    FAKE.commits = []
+    done, = talk({"action": "reapply", "index": 0})
+    assert (FAKE.current, FAKE.selected_slot) == ("Conjure PLA Silk @K1", 1) and FAKE.commits == [(1, {"filament_shrink": "99%"})]
+    assert done["screen"] == "done" and "PLA chico" in done["text"] and done["warn"] is True
+
+    Path(FAKE.storage, "history.json").write_text("roto")
+    assert talk({"action": "ready"})[1]["history"] == []                         # historial corrupto: vacío
+
+
+def check_wizard_restore():
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"},
+         {"action": "reading", "value": 215, "overrides": {}})
+    assert FAKE.preset("Conjure PLA Silk @K1").cfg["nozzle_temperature"] == "215,225"
+    FAKE.commits = []
+    start, = talk({"action": "restore"})
+    assert FAKE.commits == [(1, {"nozzle_temperature": "220,225", "nozzle_temperature_initial_layer": "225,230"})]
+    assert start["screen"] == "start" and start["error"] is False and start["notice"] == I18N["es"]["restored"].format(
+        values=describe({"nozzle_temperature": "220", "nozzle_temperature_initial_layer": "225"}, I18N["es"]))
+    assert screens(talk({"action": "ready"})) == ["i18n", "start"]               # sesión cerrada
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+    FAKE.commits = []
+    assert screens(talk({"action": "restore"})) == ["start"] and FAKE.commits == []  # nada aplicado: nada que restaurar
 
 
 def check_wizard_tips():
@@ -485,6 +590,13 @@ def check_wizard_kind():
     talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
     step, = talk({"action": "resume"})
     assert step["groups"][0]["radio"] == "Bowden" and step["max"] == 1.0
+    FAKE.reset()
+    FAKE.extruder = KeyError("extruder_type")                           # Orca sin la clave: direct drive
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+    assert step["groups"][0]["radio"] == "DDE"
+    FAKE.reset()
+    del FAKE.preset("Generic PETG @K1").is_default                       # Preset sin el atributo: no es default
+    assert "Generic" in talk({"action": "ready"})[1]["catalog"]
 
 
 def check_wizard_auto():
@@ -522,7 +634,11 @@ def check_wizard_auto():
         done, = talk({"action": "finish", "name": ""})
         assert calls == [("preset_save", {"type": "filament", "name": "Generic PETG @K1 - calibrado " + date.today().isoformat(),
                                           "filament_slot": 1})]
-        assert done["text"] == I18N["es"]["saved"].format(name=calls[0][1]["name"])
+        assert done["text"] == I18N["es"]["saved"].format(name=calls[0][1]["name"]) and done["warn"] is False
+        saved = calls[:]
+        calls.clear()
+        again, = talk({"action": "reapply", "index": 0})                 # el historial también guarda con tools
+        assert calls == saved and again["warn"] is False
     finally:
         del host.tools
 
@@ -537,6 +653,9 @@ if __name__ == "__main__":
     check_views()
     check_describe()
     check_overrides()
+    check_problem()
+    check_shrink()
+    check_restore()
     check_i18n()
     check_wizard_start()
     check_wizard_flow()
@@ -547,4 +666,6 @@ if __name__ == "__main__":
     check_wizard_variants()
     check_wizard_kind()
     check_wizard_auto()
+    check_wizard_problem()
+    check_wizard_restore()
     print("ok")

@@ -19,6 +19,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python test_filament_calibrator.py
+      - name: Changelog has the plugin version
+        run: sh .github/release-notes.sh > /dev/null || { echo "::error::Add a section for the plugin version to CHANGELOG.md"; exit 1; }
       - name: Page JS syntax
         run: |
           python -c "import re,filament_calibrator_any as f; open('page.js','w').write(re.search(r'<script>(.*)</script>', f.PAGE, re.S).group(1))"
