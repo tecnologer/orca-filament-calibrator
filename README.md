@@ -1,10 +1,34 @@
-<p align="center"><img src="assets/icon.svg" alt="Filament Calibrator icon: a filament spool measured with calipers" width="128" height="128"></p>
+<p align="center"><img src="assets/banner.png" alt="Filament Calibrator: guided per-filament calibration for OrcaSlicer. Temperature, max flow, pressure advance, flow ratio and retraction." width="100%"></p>
 
 # orca-filament-calibrator
 
 Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you through the calibration tests, turns what you read off each print into profile values, and writes them into the filament profile.
 
 The UI is in English or Spanish, following Orca's language.
+
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/step-temperature.png" alt="Temperature step: a copy of Orca's Temperature calibration dialog with the values to enter, the tower blocks to pick from with 215 °C selected, and the editable values to save" width="420">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/start.png" alt="Start screen: brand and filament selectors and the three levels" width="320">
+  <img src="assets/screenshots/summary.png" alt="Summary: each setting before and after calibration, the profile name, and the editable Basic information fields (type, vendor, color, diameter, density, price and more)" width="320">
+</p>
+
+<details>
+<summary>More steps</summary>
+
+| Max volumetric speed | Pressure advance |
+|---|---|
+| <img src="assets/screenshots/step-max-flow.png" alt="Max volumetric speed step with a measured height and the computed value" width="320"> | <img src="assets/screenshots/step-pressure-advance.png" alt="Pressure advance step with the PA Pattern dialog and the PA values to pick from" width="320"> |
+
+| Flow ratio | Retraction |
+|---|---|
+| <img src="assets/screenshots/step-flow-ratio.png" alt="Flow ratio step with the YOLO dialog and modifiers from -0.05 to +0.05" width="320"> | <img src="assets/screenshots/step-retraction.png" alt="Retraction step: height measured with calipers turned into a retraction length" width="320"> |
+
+</details>
 
 ## What it does
 
@@ -14,7 +38,7 @@ The UI is in English or Spanish, following Orca's language.
    - a copy of Orca's calibration dialog with the exact values to enter, tuned to the filament type. For example, PLA Silk gets a lower max-flow range and TPU a wider PA range.
 3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature.
 4. **Values are applied right away,** so the next test prints with them.
-5. **Finish:** optionally set the profile name, price per kg and color, then save the profile.
+5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it.
 
 You can close the window mid-calibration and resume later.
 
@@ -30,7 +54,7 @@ If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure
 
 ### Profile settings written
 
-`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`. Optionally also `filament_cost` and `default_filament_colour`.
+`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched.
 
 ### How values are computed
 
@@ -88,11 +112,24 @@ python test_filament_calibrator.py   # prints "ok"
 
 No test framework is needed: plain asserts, standard library only.
 
+CI runs the tests and checks the page's JavaScript syntax on every push and pull request.
+
+### Releasing
+
+1. Bump `version` in the header of `filament_calibrator_any.py`.
+2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+
+The release workflow checks that the tag matches the plugin version, runs the tests, builds the release notes from the commits since the previous tag, and attaches `filament_calibrator_any.py` to the GitHub release.
+
 ## Limitations
 
 - In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
 - The Spanish dialog labels are translations; your Orca may word them slightly differently.
 - Not affiliated with the OrcaSlicer project.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You can use, study, share and modify the plugin; if you distribute a modified version, or offer it to users over a network, you must publish its source under the same license.
 
 ## Research
 

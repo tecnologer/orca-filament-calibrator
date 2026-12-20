@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 tecnologer
 """Self-check: python test_filament_calibrator.py
 
 Un `orca` falso (catálogo, selección por begin_update, transacciones, storage, ventana)
@@ -29,7 +31,8 @@ class FakeOrca:
         self.presets = [
             FakePreset("Conjure PLA Silk @K1", {"filament_vendor": "Conjure", "filament_type": "PLA",
                                                 "nozzle_temperature": "220,220", "filament_flow_ratio": "0.98,0.98",
-                                                "filament_cost": "25", "default_filament_colour": '"#FF0000"'}),
+                                                "filament_cost": "25", "default_filament_colour": '"#FF0000"',
+                                                "filament_shrink": "100%,100%", "filament_soluble": "0"}),
             FakePreset("Generic PETG @K1", {"filament_vendor": "Generic", "filament_type": "PETG",
                                             "nozzle_temperature": "240", "filament_flow_ratio": "1"}),
             FakePreset("Hidden PLA", {"filament_vendor": "Conjure"}, visible=False),
@@ -233,17 +236,42 @@ def check_session():
 
 
 def check_extras():
-    assert finish_extras({}, "Def") == ("Def", {})
-    assert finish_extras({"price": "0"}, "Def") == ("Def", {"filament_cost": "0"})        # gratis es válido
-    assert finish_extras({"name": "  ", "price": "", "color": ""}, "Def") == ("Def", {})
-    assert finish_extras({"name": "Mi PLA", "price": "350.5", "color": "#ff8800"}, "Def") == (
-        "Mi PLA", {"filament_cost": "350.5", "default_filament_colour": "#FF8800"})
-    for bad in ({"price": "-1"}, {"price": "abc"}, {"color": "red"}):
+    base = {"filament_type": "PLA", "filament_vendor": "Conjure", "filament_cost": "25", "filament_shrink": "100",
+            "default_filament_colour": "", "filament_soluble": "0", "idle_temperature": "0"}
+    same = {k: v for k, v in base.items()}
+    assert finish_extras({}, "Def", base) == ("Def", {})
+    assert finish_extras({"name": "  ", "basic": same}, "Def", base) == ("Def", {})        # sin cambios: nada
+    name, values = finish_extras({"name": "Mi PLA", "basic": {
+        **same, "filament_vendor": 'Nueva "Marca"; x', "filament_cost": "0", "filament_shrink": "99.5",
+        "default_filament_colour": "#ff8800", "filament_soluble": "1", "idle_temperature": "150.4",
+        "not_a_key": "x"}}, "Def", base)
+    assert name == "Mi PLA"
+    assert values == {"filament_vendor": '"Nueva \\"Marca\\"; x"', "filament_cost": "0", "filament_shrink": "99.5%",
+                      "default_filament_colour": '"#FF8800"', "filament_soluble": "1", "idle_temperature": "150"}, values
+    assert finish_extras({"basic": {**same, "default_filament_colour": "#00FF00"}}, "D", {**base, "default_filament_colour": "#FF0000"})[1] == \
+        {"default_filament_colour": '"#00FF00"'}
+    assert finish_extras({"basic": {**same, "default_filament_colour": ""}}, "D", {**base, "default_filament_colour": "#FF0000"})[1] == \
+        {"default_filament_colour": '""'}                                  # Quitar = sin color, como Orca
+    for bad in ({"filament_cost": "-1"}, {"filament_cost": "abc"}, {"filament_shrink": "40"}, {"filament_shrink": "151"},
+                {"default_filament_colour": "red"}, {"filament_vendor": " "}, {"filament_type": ""},
+                {"filament_soluble": "yes"}, {"idle_temperature": "nan"}):
         try:
-            finish_extras(bad, "Def")
+            finish_extras({"basic": {**same, **bad}}, "Def", base)
         except ValueError:
             continue
         raise AssertionError(bad)
+
+
+def check_basic_display():
+    from filament_calibrator_any import basic_display
+    assert basic_display("filament_type", '"PLA";"PLA"') == "PLA"
+    assert basic_display("filament_vendor", '"Mi Marca"') == "Mi Marca"
+    assert basic_display("filament_shrink", "100%,100%") == "100"
+    assert basic_display("filament_density", "1.24,1.24") == "1.24"
+    assert basic_display("idle_temperature", "0") == "0" and basic_display("temperature_vitrification", "") == ""
+    assert basic_display("filament_soluble", "1") == "1" and basic_display("filament_is_support", "0;0") == "0"
+    assert basic_display("default_filament_colour", '"#ff0000"') == "#FF0000"
+    assert basic_display("default_filament_colour", '""') == ""
 
 
 def check_views():
@@ -362,16 +390,24 @@ def check_wizard_flow():
                  {"action": "reading", "value": -0.02, "overrides": {}})
     assert [p["title"] for p in posts[:3]] == [I18N["es"]["name_flow_yolo"], I18N["es"]["name_pa"], I18N["es"]["name_flow_yolo"]]
     summary = posts[3]
-    assert summary["screen"] == "summary" and summary["color"] == "#FFFFFF"   # PETG sin color válido
-    assert summary["price"] == "-"                                        # sin precio en el perfil
+    assert summary["screen"] == "summary"
+    basic = {r[0]: r for r in summary["basic"]}
+    assert list(basic)[:2] == ["filament_type", "filament_vendor"] and len(basic) == 15
+    assert basic["filament_type"][1:4] == [I18N["es"]["b_filament_type"], "type", "PETG"]
+    assert basic["filament_vendor"][3] == "Generic" and basic["default_filament_colour"][3] == ""  # sin color
+    assert basic["filament_cost"][3] == "" and basic["filament_shrink"][4:] == ["%", 50, 150]
+    assert "PETG" in summary["types"] and summary["vendors"] == ["Conjure", "Generic"]
     assert [r[0] for r in summary["rows"]] == [I18N["es"]["k_pressure_advance"], I18N["es"]["k_filament_flow_ratio"]]
     assert summary["rows"][1] == [I18N["es"]["k_filament_flow_ratio"], "1", "0.98"]
 
     FAKE.commits = []
-    done, = talk({"action": "finish", "name": "Mi PETG", "price": "300", "color": "#00ff00"})
+    form = {r[0]: r[3] for r in summary["basic"]}
+    done, = talk({"action": "finish", "name": "Mi PETG", "basic": {
+        **form, "filament_vendor": "Marca Nueva", "filament_cost": "300", "default_filament_colour": "#00ff00"}})
     assert done["screen"] == "done" and "Mi PETG" in done["text"]
     assert FAKE.commits == [(1, {"pressure_advance": "0.05", "enable_pressure_advance": "1", "filament_flow_ratio": "0.98",
-                                 "filament_cost": "300", "default_filament_colour": "#00FF00"})]
+                                 "filament_vendor": '"Marca Nueva"', "filament_cost": "300",
+                                 "default_filament_colour": '"#00FF00"'})]
     assert screens(talk({"action": "ready"})) == ["i18n", "start"]   # sesión cerrada
 
 
@@ -448,7 +484,7 @@ def check_wizard_auto():
 
         talk({"action": "reading", "value": 0.04, "overrides": {}}, {"action": "reading", "value": 0, "overrides": {}})
         calls.clear()
-        done, = talk({"action": "finish", "name": "", "price": "", "color": ""})
+        done, = talk({"action": "finish", "name": ""})
         assert calls == [("preset_save", {"type": "filament", "name": "Generic PETG @K1 - calibrado " + date.today().isoformat(),
                                           "filament_slot": 1})]
         assert done["text"] == I18N["es"]["saved"].format(name=calls[0][1]["name"])
@@ -462,6 +498,7 @@ if __name__ == "__main__":
     check_ranges()
     check_session()
     check_extras()
+    check_basic_display()
     check_views()
     check_describe()
     check_overrides()

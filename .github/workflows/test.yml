@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.x"]   # 3.12 = la que trae Orca 2.5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python test_filament_calibrator.py
+      - name: Page JS syntax
+        run: |
+          python -c "import re,filament_calibrator_any as f; open('page.js','w').write(re.search(r'<script>(.*)</script>', f.PAGE, re.S).group(1))"
+          node --check page.js

@@ -7,6 +7,8 @@
 # author = "tecnologer"
 # version = "0.1.0"
 # ///
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 tecnologer
 """Filament Calibrator: wizard de calibración por filamento para OrcaSlicer 2.5+.
 
 El núcleo (pruebas, fórmulas, sesión, textos) no depende de `orca`, para poder
@@ -63,7 +65,7 @@ def first_float(value, default=0.0):
     """Primer número de un valor de config (`"0.98"`, `"0.98;0.98"`, `[0.98]`...)."""
     if isinstance(value, (list, tuple)):
         value = value[0] if value else ""
-    text = str(value).replace(",", ";").split(";")[0].strip().strip('"[]')
+    text = str(value).replace(",", ";").split(";")[0].strip().strip('"[]%')
     try:
         return float(text)
     except ValueError:
@@ -424,10 +426,27 @@ I18N = {
         "col_key": "Ajuste",
         "col_old": "Antes",
         "col_new": "Ahora",
-        "optional": "Opcional: deja vacío para usar el valor actual.",
         "name_label": "Nombre del perfil:",
-        "price_label": "Precio por kg (actual: {price}):",
-        "color_label": "Cambiar color",
+        "basic_info": "Información básica",
+        "b_filament_type": "Tipo",
+        "b_filament_vendor": "Marca",
+        "b_filament_soluble": "Material soluble",
+        "b_filament_is_support": "Material de soporte",
+        "b_filament_change_length": "Longitud de ramming",
+        "b_default_filament_colour": "Color por defecto",
+        "b_filament_diameter": "Diámetro",
+        "b_filament_density": "Densidad",
+        "b_filament_shrink": "Contracción (XY)",
+        "b_filament_shrinkage_compensation_z": "Contracción (Z)",
+        "b_filament_cost": "Precio",
+        "b_temperature_vitrification": "Temperatura de ablandamiento",
+        "b_idle_temperature": "Temperatura en reposo",
+        "b_nozzle_temperature_range_low": "Temp. de boquilla recomendada (mín.)",
+        "b_nozzle_temperature_range_high": "Temp. de boquilla recomendada (máx.)",
+        "vendor_hint": "Elige una marca o escribe una nueva.",
+        "basic_hint": "Se guarda solo lo que cambies.",
+        "pick": "Elegir…",
+        "clear": "Quitar",
         "save_manual": "Valores aplicados. Pulsa Guardar en la pestaña Filamento y guárdalo como: {name}",
         "saved": "Perfil guardado como {name}.",
         "error": "Error: {msg}",
@@ -546,10 +565,27 @@ I18N = {
         "col_key": "Setting",
         "col_old": "Before",
         "col_new": "Now",
-        "optional": "Optional: leave empty to keep the current value.",
         "name_label": "Profile name:",
-        "price_label": "Price per kg (current: {price}):",
-        "color_label": "Change color",
+        "basic_info": "Basic information",
+        "b_filament_type": "Type",
+        "b_filament_vendor": "Vendor",
+        "b_filament_soluble": "Soluble material",
+        "b_filament_is_support": "Support material",
+        "b_filament_change_length": "Filament ramming length",
+        "b_default_filament_colour": "Default color",
+        "b_filament_diameter": "Diameter",
+        "b_filament_density": "Density",
+        "b_filament_shrink": "Shrinkage (XY)",
+        "b_filament_shrinkage_compensation_z": "Shrinkage (Z)",
+        "b_filament_cost": "Price",
+        "b_temperature_vitrification": "Softening temperature",
+        "b_idle_temperature": "Idle temperature",
+        "b_nozzle_temperature_range_low": "Recommended nozzle temp. (min)",
+        "b_nozzle_temperature_range_high": "Recommended nozzle temp. (max)",
+        "vendor_hint": "Pick a vendor or type a new one.",
+        "basic_hint": "Only what you change is saved.",
+        "pick": "Pick…",
+        "clear": "Clear",
         "save_manual": "Values applied. Press Save in the Filament tab and save it as: {name}",
         "saved": "Profile saved as {name}.",
         "error": "Error: {msg}",
@@ -657,21 +693,91 @@ def profile_name(s, tr):
     return f"{s.filament} - {tr['suffix']} {date.today().isoformat()}"
 
 
-def finish_extras(msg, default_name):
-    """Nombre, precio/kg y color opcionales del paso final -> (nombre, {clave: valor})."""
+# "Basic information" del editor de filamento de Orca (Tab.cpp TabFilament::build, 2.5.4).
+# (clave, tipo, unidad, mín, máx). Rangos de PrintConfig.cpp; None = sin límite.
+BASIC_FIELDS = [
+    ("filament_type", "type", "", None, None),
+    ("filament_vendor", "text", "", None, None),
+    ("filament_soluble", "bool", "", None, None),
+    ("filament_is_support", "bool", "", None, None),
+    ("filament_change_length", "num", "mm", 0, None),
+    ("default_filament_colour", "color", "", None, None),
+    ("filament_diameter", "num", "mm", 0, None),
+    ("filament_density", "num", "g/cm³", 0, None),
+    ("filament_shrink", "pct", "%", 50, 150),
+    ("filament_shrinkage_compensation_z", "pct", "%", 50, 150),
+    ("filament_cost", "num", "money/kg", 0, None),
+    ("temperature_vitrification", "int", "°C", None, None),
+    ("idle_temperature", "int", "°C", 0, None),
+    ("nozzle_temperature_range_low", "int", "°C", 0, None),
+    ("nozzle_temperature_range_high", "int", "°C", 0, None),
+]
+BASIC = {k: (kind, unit, lo, hi) for k, kind, unit, lo, hi in BASIC_FIELDS}
+# MaterialType.cpp (2.5.4). Lista abierta, como en Orca: se puede escribir otro tipo.
+MATERIAL_TYPES = ("ABS ABS-CF ABS-GF ASA ASA-CF ASA-GF ASA-AERO BVOH CoPE EVA FLEX HIPS PA PA-CF PA-GF PA6 PA6-CF "
+                  "PA6-GF PA11 PA11-CF PA11-GF PA12 PA12-CF PA12-GF PAHT PAHT-CF PAHT-GF PC PC-ABS PC-CF PC-PBT PCL "
+                  "PCTG PE PE-CF PE-GF PEI-1010 PEI-1010-CF PEI-1010-GF PEI-9085 PEI-9085-CF PEI-9085-GF PEEK PEEK-CF "
+                  "PEEK-GF PEKK PEKK-CF PES PET PET-CF PET-GF PETG PETG-CF PETG-GF PHA PI PLA PLA-AERO PLA-CF POM PP "
+                  "PP-CF PP-GF PPA-CF PPA-GF PPS PPS-CF PPSU PSU PVA PVB PVDF SBS TPI TPS TPU").split()
+COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def basic_display(key, raw):
+    """Valor de config de Orca (`"PLA";"PLA"`, `100%,100%`, `1`) -> texto para el formulario."""
+    kind = BASIC[key][0]
+    if kind in ("type", "text"):
+        return clean(raw)
+    if kind == "color":
+        c = clean(raw)
+        return c.upper() if COLOR_RE.fullmatch(c) else ""
+    if kind == "bool":
+        return "1" if clean(raw).lower() in ("1", "true") else "0"
+    x = first_float(raw, None)
+    if x is None:
+        return ""
+    return str(int(round(x))) if kind == "int" else fmt(x)
+
+
+def _quote(text):
+    """Cadena de Orca entre comillas (Config.cpp unescape_strings_cstyle): admite ; y espacios."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def basic_value(key, value):
+    """Valor del formulario -> valor serializado para Orca. ValueError si no es válido."""
+    kind, _unit, lo, hi = BASIC[key]
+    text = str(value if value is not None else "").strip()
+    if kind in ("type", "text"):
+        if not text:
+            raise ValueError(f"{key}: vacío")
+        return _quote(text)
+    if kind == "color":
+        if text and not COLOR_RE.fullmatch(text):
+            raise ValueError(f"{key}: {text}")
+        return _quote(text.upper())
+    if kind == "bool":
+        if text not in ("0", "1"):
+            raise ValueError(f"{key}: {text}")
+        return text
+    x = float(text)
+    if x != x or (lo is not None and x < lo) or (hi is not None and x > hi):
+        raise ValueError(f"{key}: {text}")
+    if kind == "int":
+        return str(int(round(x)))
+    return fmt(x) + ("%" if kind == "pct" else "")
+
+
+def finish_extras(msg, default_name, base):
+    """Paso final: nombre y Basic information editados -> (nombre, {clave: valor}) solo con lo que cambió."""
     name = str(msg.get("name") or "").strip() or default_name
     values = {}
-    price = msg.get("price")
-    if price not in (None, ""):
-        price = float(price)
-        if not price >= 0:
-            raise ValueError(f"precio inválido: {price}")
-        values["filament_cost"] = fmt(price)
-    color = msg.get("color")
-    if color:
-        if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(color)):
-            raise ValueError(f"color inválido: {color}")
-        values["default_filament_colour"] = str(color).upper()
+    for key, value in (msg.get("basic") or {}).items():
+        if key not in BASIC:
+            continue
+        shown = str(value if value is not None else "").strip()
+        if shown == base.get(key, ""):
+            continue
+        values[key] = basic_value(key, shown)
     return name, values
 
 
@@ -727,6 +833,17 @@ button.danger{background:var(--err);border-color:var(--err)}
 .confirm{margin-top:16px;padding:12px;border:1px solid var(--err);border-radius:6px}
 table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .color-row{display:flex;gap:12px;align-items:center}
+.pick{display:inline-flex;align-items:center;gap:8px;min-width:140px;justify-content:center;background:color-mix(in srgb,var(--orca-fg) 12%,transparent);color:var(--orca-fg);border:1px solid var(--orca-border)}
+.basic{margin:16px 0 0;padding:8px 12px 4px;border:1px solid var(--orca-border);border-radius:6px}
+.basic legend{padding:0 4px;font-weight:600}
+.bf{display:grid;grid-template-columns:1fr 11em 4.5em;gap:4px 8px;align-items:center;margin-top:6px}
+.bf input[type=text],.bf input[type=number]{width:100%;min-height:28px}
+.bf input[type=number]{text-align:right;font-variant-numeric:tabular-nums}
+.bf input[type=checkbox]{justify-self:start}
+.bf .full{grid-column:1/-1;margin:0}.bf .error:empty{display:none}
+.bf .color-row{display:flex;gap:6px}.bf .pick{min-width:0;flex:1}
+.swatch{width:16px;height:16px;border-radius:3px;border:1px solid var(--orca-border)}
+.color-row label{font-weight:600}
 .dlg{border:1px solid var(--orca-border);border-radius:6px;margin:8px 0;overflow:hidden}
 .dlg-title{padding:6px 12px;border-bottom:1px solid var(--orca-border);font-weight:600;font-size:13px}
 .grp{margin:8px 12px;border:1px solid var(--orca-border);border-radius:4px;padding:4px 12px 8px}
@@ -880,17 +997,55 @@ function askCancel(){
 function viewSummary(m){
   let h=header(T.summary)+`<section class="card"><table><thead><tr><th>${esc(T.col_key)}</th><th>${esc(T.col_old)}</th><th>${esc(T.col_new)}</th></tr></thead><tbody>`;
   for(const r of m.rows)h+=`<tr><td>${esc(r[0])}</td><td class="num">${esc(r[1])}</td><td class="num"><b>${esc(r[2])}</b></td></tr>`;
-  h+=`</tbody></table></section><p class="help">${esc(T.optional)}</p>`;
+  h+=`</tbody></table></section>`;
   h+=`<div class="field"><label for="pname">${esc(T.name_label)}</label><input id="pname" type="text" value="${esc(m.name)}"></div>`;
-  h+=`<div class="field"><label for="price">${esc(T.price_label.replace("{price}",m.price))}</label><input id="price" type="number" min="0" step="any" inputmode="decimal" aria-describedby="price-err"><p class="error" id="price-err" aria-live="polite"></p></div>`;
-  h+=`<div class="field color-row"><input id="chcolor" type="checkbox"><label for="chcolor" style="margin:0">${esc(T.color_label)}</label><input id="color" type="color" value="${esc(m.color)}" aria-label="${esc(T.color_label)}" oninput="$('chcolor').checked=true"></div>`;
-  h+=`<div class="actions"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><div class="end"><button onclick="finish()">${esc(T.btn_finish)}</button></div></div>`;
+  h+=`<fieldset class="basic"><legend>${esc(T.basic_info)}</legend><p class="help">${esc(T.basic_hint)}</p>`;
+  h+=`<datalist id="types">${m.types.map(t=>`<option value="${esc(t)}">`).join("")}</datalist>`;
+  h+=`<datalist id="vendors">${m.vendors.map(t=>`<option value="${esc(t)}">`).join("")}</datalist>`;
+  for(const [k,label,kind,v,unit,lo,hi] of m.basic){
+    const id="b-"+k,attrs=`id="${id}" data-key="${esc(k)}" data-kind="${kind}" aria-describedby="${id}-err"`;
+    let ctl;
+    if(kind==="bool")ctl=`<input type="checkbox" ${attrs} ${v==="1"?"checked":""}>`;
+    else if(kind==="color")ctl=`<span class="color-row"><button type="button" id="pick" class="pick" onclick="$('color').click()"></button><button type="button" id="clear" class="secondary" onclick="pickColor('')">${esc(T.clear)}</button><input id="color" class="sr" type="color" value="${esc(v||"#FFFFFF")}" tabindex="-1" aria-hidden="true" oninput="pickColor(this.value)"></span>`;
+    else if(kind==="type"||kind==="text")ctl=`<input type="text" ${attrs} value="${esc(v)}" list="${kind==="type"?"types":"vendors"}" required>`;
+    else ctl=`<input type="number" ${attrs} value="${esc(v)}" step="${kind==="int"?1:"any"}" inputmode="decimal" ${lo!==null?`min="${lo}"`:""} ${hi!==null?`max="${hi}"`:""}>`;
+    h+=`<div class="bf"><label for="${kind==="color"?"pick":id}">${esc(label)}</label>${ctl}<span class="unit">${esc(unit)}</span>`;
+    if(k==="filament_vendor")h+=`<p class="help full">${esc(T.vendor_hint)}</p>`;
+    h+=`<p class="error full" id="${id}-err" aria-live="polite"></p></div>`;
+    if(kind==="color")COLOR0=v;
+  }
+  h+=`</fieldset><div class="actions"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><div class="end"><button onclick="finish()">${esc(T.btn_finish)}</button></div></div>`;
   return h;
 }
+// Como el editor de filamento de Orca: "Pick…" si no hay color.
+let COLOR="",COLOR0="";
+function pickColor(c){
+  COLOR=c;
+  $("pick").innerHTML=c?`<span class="swatch" style="background:${esc(c)}" aria-hidden="true"></span>${esc(c.toUpperCase())}`:esc(T.pick);
+  $("clear").hidden=!c;
+}
+function basicValues(){
+  const out={};let first=null;
+  document.querySelectorAll(".basic [data-key]").forEach(i=>{
+    let v,bad=false;
+    if(i.dataset.kind==="bool")v=i.checked?"1":"0";
+    else{
+      v=i.value.trim();
+      if(i.type==="number")bad=v===""||!i.checkValidity();
+      else bad=v==="";
+    }
+    i.setAttribute("aria-invalid",bad?"true":"false");
+    $(i.id+"-err").textContent=bad?(i.type==="number"&&v!==""?T.err_range.replace("{min}",i.min||"−∞").replace("{max}",i.max||"∞"):T.err_empty):"";
+    if(bad&&!first)first=i;
+    out[i.dataset.key]=v;
+  });
+  out.default_filament_colour=COLOR;
+  if(first){first.focus();return null;}
+  return out;
+}
 function finish(){
-  const p=$("price"),v=p.value.trim();
-  if(v!==""&&!(parseFloat(v)>=0)){p.setAttribute("aria-invalid","true");$("price-err").textContent=T.err_range.replace("{min}","0").replace("{max}","∞");p.focus();return;}
-  send("finish",{name:$("pname").value,price:v,color:$("chcolor").checked?$("color").value:""});
+  const b=basicValues();
+  if(b)send("finish",{name:$("pname").value,basic:b});
 }
 function viewDone(m){
   return header()+`<div class="notice" role="status">${ICON_OK}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
@@ -909,6 +1064,7 @@ function render(m){
   $("app").innerHTML=(VIEWS[m.screen]||(()=>""))(m);
   if(m.screen!=="done"&&m.notice)(document.querySelector(".stepper")||document.querySelector(".sub")||document.querySelector("h1")).insertAdjacentHTML("afterend",notice(m));
   if(m.screen==="start")fillFil(m.filament);
+  if(m.screen==="summary")pickColor(COLOR0);
   if(m.screen==="step"){
     const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r");
     inputs.forEach(i=>{i.addEventListener(m.choices?"change":"input",()=>{validReading(false);preview();});i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();});});
@@ -1005,9 +1161,9 @@ if orca is not None:
                     base[key] = fmt(first_float(bundle.full_config_value(key)))
                 except Exception:
                     pass
-            for key in ("filament_cost", "default_filament_colour"):
+            for key in BASIC:
                 try:
-                    base[key] = clean(bundle.full_config_value(key))
+                    base[key] = basic_display(key, bundle.full_config_value(key))
                 except Exception:
                     pass
             try:
@@ -1049,10 +1205,10 @@ if orca is not None:
                 rows = [[tr.get(f"k_{k}", k), f"{cur.get(k, '-')} {UNITS.get(k, '')}".strip(),
                          f"{v} {UNITS.get(k, '')}".strip()]
                         for k, v in s.values.items() if k != "enable_pressure_advance"]
-                color = cur.get("default_filament_colour", "")
-                self._post({"screen": "summary", "rows": rows, "name": profile_name(s, tr),
-                            "price": cur.get("filament_cost") or "-",
-                            "color": color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else "#FFFFFF",
+                basic = [[k, tr[f"b_{k}"], kind, cur.get(k, ""), unit, lo, hi]
+                         for k, kind, unit, lo, hi in BASIC_FIELDS]
+                self._post({"screen": "summary", "rows": rows, "name": profile_name(s, tr), "basic": basic,
+                            "types": MATERIAL_TYPES, "vendors": list(self._catalog()[0]),
                             "notice": notice, "error": error})
                 return
             view = step_view(s, tr)
@@ -1135,7 +1291,7 @@ if orca is not None:
                 step=tr[f"name_{s.steps[s.idx - 1]}"], values=describe(result, tr)))
 
         def _do_finish(self, msg, s, tr):
-            name, extras = finish_extras(msg, profile_name(s, tr))
+            name, extras = finish_extras(msg, profile_name(s, tr), s.base)
             # Reaplicar todo: una prueba pudo crear un proyecto nuevo y descartarlo.
             self._apply(s, {**s.values, **extras})
             text = tr["save_manual"].format(name=name)
