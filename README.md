@@ -146,8 +146,9 @@ CI runs the tests and checks the page's JavaScript syntax on every push and pull
 1. Bump `version` in the header of `filament_calibrator_any.py`.
 2. Add a `## 0.2.0` section to [CHANGELOG.md](CHANGELOG.md) with what changed.
 3. Commit and push `main`, then push the tag in a separate push: `git tag 0.2.0 && git push origin 0.2.0`. Tags carry the bare version, without a `v`.
+4. Open the draft release on GitHub and press **Publish release**.
 
-The release workflow checks that the tag matches the plugin version, runs the tests, takes the release notes from that version's section of the changelog (or, if there is none, from the commits since the previous tag), and attaches `filament_calibrator_any.py` to the GitHub release. It then publishes the same file and notes as a new version on the OrcaCloud plugin hub, through the repository connection set up in the hub (*Edit plugin → GitHub publishing*); no secrets are needed. The tag must be higher than the version already on the hub.
+The release workflow checks that the tag matches the plugin version, runs the tests, takes the release notes from that version's section of the changelog (or, if there is none, from the commits since the previous tag), and leaves a draft GitHub release with `filament_calibrator_any.py` attached. Publishing it runs a second workflow that uploads the same file and notes as a new version on the OrcaCloud plugin hub, through the repository connection set up in the hub (*Edit plugin → GitHub publishing*); no secrets are needed. The tag must be higher than the version already on the hub.
 
 ## Limitations
 

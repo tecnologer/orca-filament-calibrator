@@ -1,0 +1,32 @@
+name: publish to orcacloud
+
+# Lo dispara publicar el release en GitHub (el borrador que deja release.yml). OrcaCloud exige que el token
+# OIDC venga de un evento release; un release creado con GITHUB_TOKEN no dispara workflows, por eso es aparte.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write   # token OIDC para OrcaCloud, sin secretos
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish to OrcaCloud
+        env:
+          PUBLISH_URL: https://api.orcaslicer.com/api/v1/plugin-publish/plugins/3cdcde0d-d213-4938-8548-22341094aaa1/releases
+        run: |
+          token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)
+          metadata=$(jq '{version: .release.tag_name, changelog: ((.release.body // "")[:4000])}' "$GITHUB_EVENT_PATH")
+          status=$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $token" \
+            --form-string "metadata=$metadata" -F "files=@filament_calibrator_any.py" "$PUBLISH_URL")
+          # Solo el estado: los logs de un repo público son públicos.
+          if [ "$status" != 201 ]; then
+            echo "::error::OrcaCloud returned $status: $(jq -r '.message // .error // empty' response.json)"
+            exit 1
+          fi
+          echo "Published $GITHUB_REF_NAME to OrcaCloud"

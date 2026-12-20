@@ -2,6 +2,7 @@ name: release
 
 # Publicar: subir `version` en la cabecera del plugin, escribir su sección en CHANGELOG.md, commit,
 # push de main y, en un push aparte, `git tag X.Y.Z && git push origin X.Y.Z` (sin v).
+# Deja el release como borrador: al pulsar Publish en GitHub, publish-orcacloud.yml lo sube al hub.
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]   # 0.2.0, como la versión del plugin y del hub
@@ -9,7 +10,6 @@ on:
 
 permissions:
   contents: write   # crear el release
-  id-token: write   # token OIDC para publicar en OrcaCloud, sin secretos
 
 jobs:
   release:
@@ -55,20 +55,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" filament_calibrator_any.py \
-            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
-
-      - name: Publish to OrcaCloud
-        env:
-          PUBLISH_URL: https://api.orcaslicer.com/api/v1/plugin-publish/plugins/3cdcde0d-d213-4938-8548-22341094aaa1/releases
-        run: |
-          token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)
-          metadata=$(jq -n --arg v "$GITHUB_REF_NAME" --rawfile c notes.md '{version: $v, changelog: $c[:4000]}')
-          status=$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $token" \
-            --form-string "metadata=$metadata" -F "files=@filament_calibrator_any.py" "$PUBLISH_URL")
-          # Solo el estado: los logs de un repo público son públicos.
-          if [ "$status" != 201 ]; then
-            echo "::error::OrcaCloud returned $status: $(jq -r '.error // empty' response.json)"
-            exit 1
-          fi
-          echo "Published $GITHUB_REF_NAME to OrcaCloud"
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag --draft
