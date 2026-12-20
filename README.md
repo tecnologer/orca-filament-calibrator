@@ -82,7 +82,7 @@ If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure
 1. Download `filament_calibrator_any.py`. The `_any` suffix is required: Orca expects plugin filenames to end with an OS/arch target, and `any` means pure Python.
 2. In Orca, open the main menu (☰) → **Plugins**.
 3. Click the **▾** next to *Install plugin* → **Install local plugin**, and pick the file. Don't use *Create plugin*; that's for publishing to the hub.
-4. Run **Filament Calibrator** from the plugin's scripts.
+4. Run it: press **Space** (or ☰ → **Open Speed Dial**) and search *Filament Calibrator*, or click **Run "Filament Calibrator"** on the plugin's card in the Plugins dialog.
 
 To update, install the file again over the old one.
 
