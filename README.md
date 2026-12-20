@@ -1,0 +1,97 @@
+# orca-filament-calibrator
+
+Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you through the calibration tests, turns what you read off each print into profile values, and writes them into the filament profile.
+
+The UI is in English or Spanish, following Orca's language.
+
+## What it does
+
+1. **Pick the filament** (brand → filament) and how thorough to be.
+2. **Run each test.** For every step the wizard shows:
+   - what the test corrects and how to pick the best value (collapsible tips);
+   - a copy of Orca's calibration dialog with the exact values to enter, tuned to the filament type. For example, PLA Silk gets a lower max-flow range and TPU a wider PA range.
+3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature.
+4. **Values are applied right away,** so the next test prints with them.
+5. **Finish:** optionally set the profile name, price per kg and color, then save the profile.
+
+You can close the window mid-calibration and resume later.
+
+### Levels
+
+| Level | Tests |
+|---|---|
+| Quick | Pressure advance, Flow ratio (YOLO) |
+| Standard | Temperature, Max volumetric speed, Pressure advance, Flow ratio (YOLO), Retraction |
+| Thorough | Like Standard, with 2-pass flow ratio (coarse + fine) |
+
+If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure advance test once.
+
+### Profile settings written
+
+`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`. Optionally also `filament_cost` and `default_filament_colour`.
+
+### How values are computed
+
+| Test | From your reading |
+|---|---|
+| Temperature | The temperature of the chosen block. Nozzle and first layer can be edited separately. |
+| Max volumetric speed | `(start + height × step) × 0.85` (15% safety margin) |
+| Pressure advance | The value printed next to the chosen pattern |
+| Flow ratio YOLO | `current + modifier` |
+| Flow ratio 2-pass | `current × (100 + modifier) / 100` |
+| Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower |
+
+## Requirements
+
+- OrcaSlicer **2.5.0 or newer**, with the Python plugin system. Tested on 2.5.4.
+- Any printer Orca supports. Development used a Klipper printer (Creality K1).
+
+### Guided vs. automatic mode
+
+- **Orca 2.5.x (guided):** plugins can't open the Calibration dialogs. You open each test from the *Calibration* menu, set the values shown and press OK. At the end you press **Save** in Orca.
+- **Orca with `orca.host.tools` (currently master/nightly; automatic):** a *Launch automatically* button generates and slices each test for you, and the profile is saved at the end without the Save step. This path is covered by tests with a fake Orca, but not yet tested in a real nightly.
+
+## Install
+
+1. Download `filament_calibrator_any.py`. The `_any` suffix is required: Orca expects plugin filenames to end with an OS/arch target, and `any` means pure Python.
+2. In Orca, open the main menu (☰) → **Plugins**.
+3. Click the **▾** next to *Install plugin* → **Install local plugin**, and pick the file. Don't use *Create plugin*; that's for publishing to the hub.
+4. Run **Filament Calibrator** from the plugin's scripts.
+
+To update, install the file again over the old one.
+
+### Settings
+
+- **Show tips:** whether the "What this corrects" and "How to pick" sections start open. Toggle it in the wizard header; it is remembered.
+
+## Customizing per material
+
+The ranges per filament type live in `PROFILES` inside `filament_calibrator_any.py`. Temperature ranges match Orca's own dialog; the max-flow, PA and retraction ranges that differ from Orca's defaults are heuristics. Optional keys:
+
+```python
+"TPU": {..., "flow_pattern": "monotonic",                  # flow test top surface
+             "pa_accelerations": "1000,5000,10000",        # Adaptive PA patterns
+             "pa_speeds": "50,150,300"},
+```
+
+Reading several patterns into an adaptive PA model is not implemented yet.
+
+## Development
+
+The core (tests, formulas, session, texts) has no dependency on Orca. The Orca layer is tested against a fake `orca` module.
+
+```sh
+python test_filament_calibrator.py   # prints "ok"
+```
+
+No test framework is needed: plain asserts, standard library only.
+
+## Limitations
+
+- In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
+- The Spanish dialog labels are translations; your Orca may word them slightly differently.
+- Not affiliated with the OrcaSlicer project.
+
+## Research
+
+`nuevo_plugin.md`, `alternativas_mcp_skill.md` and `reports/` hold the research (in Spanish) that led to building this as a native plugin.
