@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import types
+from pathlib import Path
 from datetime import date
 
 
@@ -21,7 +22,7 @@ class FakePreset:
         return self._label
 
     def config_value(self, key):
-        return self.cfg.get(key, "")
+        return self.cfg.get(key)        # Orca devuelve None si la clave no existe
 
 
 class FakeOrca:
@@ -30,7 +31,9 @@ class FakeOrca:
     def reset(self, current="Conjure PLA Silk @K1"):
         self.presets = [
             FakePreset("Conjure PLA Silk @K1", {"filament_vendor": "Conjure", "filament_type": "PLA",
-                                                "nozzle_temperature": "220,220", "filament_flow_ratio": "0.98,0.98",
+                                                "filament_extruder_variant": TWO_VARIANTS,
+                                                "nozzle_temperature": "220,225", "nozzle_temperature_initial_layer": "225,230",
+                                                "filament_flow_ratio": "0.98,0.95",
                                                 "filament_cost": "25", "default_filament_colour": '"#FF0000"',
                                                 "filament_shrink": "100%,100%", "filament_soluble": "0"}),
             FakePreset("Generic PETG @K1", {"filament_vendor": "Generic", "filament_type": "PETG",
@@ -41,6 +44,7 @@ class FakeOrca:
         ]
         self.current = current
         self.extruder = "Direct Drive"
+        self.printer = FakePreset("K1", {"printer_extruder_variant": '"Direct Drive Standard"'})
         self.commits = []           # [(slot, {clave: valor})]
         self.config = None
         self.storage = tempfile.mkdtemp()
@@ -50,6 +54,7 @@ class FakeOrca:
         return next(p for p in self.presets if p.label() == name)
 
 
+TWO_VARIANTS = '"Direct Drive Standard";"Direct Drive High Flow"'
 FAKE = FakeOrca()
 
 
@@ -118,6 +123,8 @@ def _install_fake_orca():
     bundle = types.SimpleNamespace(
         full_config_value=full_config_value,
         current_filament_preset_names=lambda: [FAKE.current],
+        current_filament_presets=lambda: [FAKE.preset(FAKE.current)],
+        current_printer_preset=lambda: FAKE.printer,
         filaments=Filaments())
     orca.host = types.SimpleNamespace(
         preset_bundle=lambda: bundle,
@@ -137,7 +144,7 @@ _install_fake_orca()
 
 from filament_calibrator_any import (I18N, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      first_float, reading_choices, step_params,
-                                     step_view, FilamentWizard)
+                                     step_view, variant_get, variant_index, variant_set, FilamentWizard)
 
 
 def check_compute():
@@ -432,6 +439,40 @@ def check_wizard_errors():
     assert screens(talk({"action": "nonsense"})) == ["start"]
 
 
+def check_variants():
+    assert variant_index(TWO_VARIANTS, '"Direct Drive High Flow"') == 1
+    assert variant_index(TWO_VARIANTS, '"Direct Drive Standard"') == 0
+    assert variant_index('"Direct Drive Standard"', '"Bowden Standard"') == 0      # una sola variante
+    assert variant_index(None, None) == 0
+    assert variant_index(TWO_VARIANTS, '"Bowden Standard"') is None                # la activa no está
+    assert variant_index(TWO_VARIANTS, '"Direct Drive High Flow";"Direct Drive High Flow"') == 1
+    assert variant_index(TWO_VARIANTS, '"Direct Drive Standard";"Direct Drive High Flow"') is None
+    assert variant_get("220,225", 1) == "225" and variant_get("220", 1) == "220" and variant_get(None, 0) == ""
+    assert variant_set("220,225", 1, "215") == "220,215" and variant_set("220,225", 0, "215") == "215,225"
+    assert variant_set("220", 1, "215") == "215" and variant_set(None, 0, "215") == "215"
+    try:
+        variant_set("220,225", 2, "215")
+        raise AssertionError("índice fuera de la lista")
+    except ValueError:
+        pass
+
+
+def check_wizard_variants():
+    """Solo cambia la entrada de la variante activa; las demás quedan igual."""
+    FAKE.reset()
+    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
+    base = json.loads((Path(FAKE.storage) / "session.json").read_text())["base"]
+    assert (base["nozzle_temperature"], base["filament_flow_ratio"]) == ("225", "0.95"), base
+    talk({"action": "reading", "value": 215, "overrides": {}})
+    assert FAKE.commits == [(1, {"nozzle_temperature": "220,215", "nozzle_temperature_initial_layer": "225,215"})]
+    # Dos boquillas con variantes distintas: no se sabe cuál cambiar -> error, nada escrito.
+    FAKE.reset()
+    FAKE.printer.cfg["printer_extruder_variant"] = TWO_VARIANTS
+    crash, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+    assert crash["screen"] == "done" and I18N["es"]["variant_unknown"] in crash["text"] and FAKE.commits == []
+
+
 def check_wizard_tips():
     FAKE.reset()
     assert talk({"action": "set_tips", "value": False}) == []
@@ -507,6 +548,8 @@ if __name__ == "__main__":
     check_wizard_flow()
     check_wizard_errors()
     check_wizard_tips()
+    check_variants()
+    check_wizard_variants()
     check_wizard_kind()
     check_wizard_auto()
     print("ok")

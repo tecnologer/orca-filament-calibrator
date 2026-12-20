@@ -125,6 +125,7 @@ The release workflow checks that the tag matches the plugin version, runs the te
 
 - In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
 - The Spanish dialog labels are translations; your Orca may word them slightly differently.
+- Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
 - Not affiliated with the OrcaSlicer project.
 
 ## License

@@ -72,6 +72,40 @@ def first_float(value, default=0.0):
         return default
 
 
+# Las KEYS guardan un valor por variante de extrusor ("220,225"): filament_extruder_variant
+# nombra las columnas y printer_extruder_variant dice cuál usa la impresora. Solo se toca esa.
+def _strings(raw):
+    """Lista de strings de Orca (`"a";"b"`)."""
+    text = str(raw or "")
+    return re.findall(r'"([^"]*)"', text) or [p.strip() for p in text.split(";") if p.strip()]
+
+
+def variant_index(filament_variants, printer_variants):
+    """Columna de la variante activa; None si la impresora usa varias variantes distintas o ninguna conocida."""
+    names, active = _strings(filament_variants), set(_strings(printer_variants))
+    if len(names) <= 1:
+        return 0
+    if len(active) == 1 and (name := next(iter(active))) in names:
+        return names.index(name)
+    return None
+
+
+def variant_get(raw, i):
+    parts = str(raw if raw is not None else "").split(",")
+    return parts[i] if i < len(parts) else parts[0]
+
+
+def variant_set(raw, i, value):
+    """Cambia solo la columna i; un escalar sigue siendo escalar."""
+    parts = str(raw if raw is not None else "").split(",")
+    if len(parts) <= 1:
+        return value
+    if i >= len(parts):
+        raise ValueError(f"variant {i} missing in {raw!r}")
+    parts[i] = value
+    return ",".join(parts)
+
+
 # Por tipo de filamento. temp y temp_label: diálogo de Temperatura de Orca
 # (calib_dlg.cpp on_filament_type_changed). mvs/pa/retraction distintos de los
 # valores por defecto de Orca son heurística propia.
@@ -450,6 +484,7 @@ I18N = {
         "save_manual": "Valores aplicados. Pulsa Guardar en la pestaña Filamento y guárdalo como: {name}",
         "saved": "Perfil guardado como {name}.",
         "error": "Error: {msg}",
+        "variant_unknown": "No se pudo saber qué variante de extrusor usa la impresora (¿boquillas distintas?). Edita el preset en Orca.",
         "suffix": "calibrado",
         "ask_temp": "Temperatura del mejor bloque (°C):",
         "ask_mvs": "Altura (mm) donde la superficie pierde calidad o falla:",
@@ -589,6 +624,7 @@ I18N = {
         "save_manual": "Values applied. Press Save in the Filament tab and save it as: {name}",
         "saved": "Profile saved as {name}.",
         "error": "Error: {msg}",
+        "variant_unknown": "Couldn't tell which extruder variant the printer uses (different nozzles?). Edit the preset in Orca.",
         "suffix": "calibrated",
         "ask_temp": "Temperature of the best block (°C):",
         "ask_mvs": "Height (mm) where the surface degrades or fails:",
@@ -1152,13 +1188,24 @@ if orca is not None:
                 self._q.put(None)
 
         # -- lectura y escritura de presets (worker) -------------------------
-        def _read_filament(self):
+        def _variant(self, slot, tr):
+            """(preset del slot, columna de la variante activa)."""
+            bundle = orca.host.preset_bundle()
+            preset = bundle.current_filament_presets()[slot - 1]
+            i = variant_index(preset.config_value("filament_extruder_variant"),
+                              bundle.current_printer_preset().config_value("printer_extruder_variant"))
+            if i is None:
+                raise ValueError(tr["variant_unknown"])
+            return preset, i
+
+        def _read_filament(self, tr):
             bundle = orca.host.preset_bundle()
             name = bundle.current_filament_preset_names()[0]
+            preset, i = self._variant(1, tr)
             base = {}
             for key in KEYS:
                 try:
-                    base[key] = fmt(first_float(bundle.full_config_value(key)))
+                    base[key] = fmt(first_float(variant_get(preset.config_value(key), i)))
                 except Exception:
                     pass
             for key in BASIC:
@@ -1192,7 +1239,10 @@ if orca is not None:
             vendor = next((v for v, names in cat.items() if current in names), next(iter(cat), ""))
             return cat, vendor, current
 
-        def _apply(self, s, values):
+        def _apply(self, s, values, tr):
+            preset, i = self._variant(s.slot, tr)
+            # Serializar todo antes de abrir la transacción: un error no deja nada a medias.
+            values = {k: variant_set(preset.config_value(k), i, v) if k in KEYS else v for k, v in values.items()}
             tx = orca.host.preset.filament.begin_update(s.slot, "")
             for key, value in values.items():
                 tx.set(key, value)
@@ -1256,7 +1306,7 @@ if orca is not None:
         def _do_start(self, msg, s, tr):
             # begin_update con nombre selecciona ese filamento en el slot 1 (flujo normal de la UI).
             orca.host.preset.filament.begin_update(1, msg["filament"])
-            name, base, bowden, kind = self._read_filament()
+            name, base, bowden, kind = self._read_filament(tr)
             s = Session(filament=name, slot=1, level=msg["level"], bowden=bowden, base=base, kind=kind)
             self._save(s)
             self._show_step(s, tr, tr["filament_kind"].format(kind=f"{name} → {kind}"))
@@ -1285,7 +1335,7 @@ if orca is not None:
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
             result = s.record(float(msg.get("value")), msg.get("overrides"))
             # Aplicar ya: la siguiente prueba debe usar el valor nuevo (p. ej. temperatura antes de MVS).
-            self._apply(s, result)
+            self._apply(s, result, tr)
             self._save(s)
             self._show_step(s, tr, tr["applied"].format(
                 step=tr[f"name_{s.steps[s.idx - 1]}"], values=describe(result, tr)))
@@ -1293,7 +1343,7 @@ if orca is not None:
         def _do_finish(self, msg, s, tr):
             name, extras = finish_extras(msg, profile_name(s, tr), s.base)
             # Reaplicar todo: una prueba pudo crear un proyecto nuevo y descartarlo.
-            self._apply(s, {**s.values, **extras})
+            self._apply(s, {**s.values, **extras}, tr)
             text = tr["save_manual"].format(name=name)
             if _tools() is not None:
                 try:
