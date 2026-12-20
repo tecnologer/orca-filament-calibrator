@@ -1,0 +1,475 @@
+"""Self-check: python test_filament_calibrator.py
+
+Un `orca` falso (catálogo, selección por begin_update, transacciones, storage, ventana)
+deja probar también la capa de Orca: execute() recibe mensajes como los manda la página.
+"""
+import json
+import sys
+import tempfile
+import types
+from datetime import date
+
+
+class FakePreset:
+    def __init__(self, label, cfg, visible=True, compatible=True, default=False):
+        self._label, self.cfg = label, cfg
+        self.is_visible, self.is_compatible, self.is_default = visible, compatible, default
+
+    def label(self):
+        return self._label
+
+    def config_value(self, key):
+        return self.cfg.get(key, "")
+
+
+class FakeOrca:
+    """Estado del Orca falso; FAKE.reset() antes de cada conversación."""
+
+    def reset(self, current="Conjure PLA Silk @K1"):
+        self.presets = [
+            FakePreset("Conjure PLA Silk @K1", {"filament_vendor": "Conjure", "filament_type": "PLA",
+                                                "nozzle_temperature": "220,220", "filament_flow_ratio": "0.98,0.98",
+                                                "filament_cost": "25", "default_filament_colour": '"#FF0000"'}),
+            FakePreset("Generic PETG @K1", {"filament_vendor": "Generic", "filament_type": "PETG",
+                                            "nozzle_temperature": "240", "filament_flow_ratio": "1"}),
+            FakePreset("Hidden PLA", {"filament_vendor": "Conjure"}, visible=False),
+            FakePreset("Other printer PLA", {"filament_vendor": "Conjure"}, compatible=False),
+            FakePreset("Default Filament", {"filament_vendor": "Generic"}, default=True),
+        ]
+        self.current = current
+        self.extruder = "Direct Drive"
+        self.commits = []           # [(slot, {clave: valor})]
+        self.config = None
+        self.storage = tempfile.mkdtemp()
+        self.posts = []
+
+    def preset(self, name):
+        return next(p for p in self.presets if p.label() == name)
+
+
+FAKE = FakeOrca()
+
+
+def _install_fake_orca():
+    orca = types.ModuleType("orca")
+
+    class Base:
+        def get_config(self):
+            return FAKE.config
+
+        def save_config(self, text):
+            FAKE.config = text
+            return True
+
+    class Tx:
+        def __init__(self, slot):
+            self.slot, self.staged = slot, {}
+
+        def set(self, key, value):
+            assert isinstance(value, str), (key, value)     # Orca solo acepta strings serializados
+            assert key not in self.staged, key
+            self.staged[key] = value
+
+        def commit(self):
+            FAKE.preset(FAKE.current).cfg.update(self.staged)
+            FAKE.commits.append((self.slot, dict(self.staged)))
+
+    def begin_update(slot, name=""):
+        if name:
+            FAKE.current, FAKE.selected_slot = name, slot
+        return Tx(slot)
+
+    class Window:
+        def __init__(self, on_message, on_close):
+            self.open = True
+            self.on_message, self.on_close = on_message, on_close
+
+        def post(self, data):
+            FAKE.posts.append(data)
+
+        def is_open(self):
+            return self.open
+
+        def close(self):
+            self.open = False
+
+    def create_window(html, title, w, h, on_message, on_close):
+        win = Window(on_message, on_close)
+        for m in FAKE.script:      # la página manda estos mensajes en orden y luego se cierra
+            on_message(m)
+        on_close()
+        return win
+
+    def full_config_value(key):
+        if key == "extruder_type":
+            return FAKE.extruder
+        return FAKE.preset(FAKE.current).config_value(key)
+
+    class Filaments:
+        def size(self):
+            return len(FAKE.presets)
+
+        def preset(self, i):
+            return FAKE.presets[i]
+
+    bundle = types.SimpleNamespace(
+        full_config_value=full_config_value,
+        current_filament_preset_names=lambda: [FAKE.current],
+        filaments=Filaments())
+    orca.host = types.SimpleNamespace(
+        preset_bundle=lambda: bundle,
+        preset=types.SimpleNamespace(filament=types.SimpleNamespace(begin_update=begin_update)),
+        plugin=types.SimpleNamespace(storage=lambda: FAKE.storage),
+        app_info=lambda: {"language": FAKE.language},
+        ui=types.SimpleNamespace(create_window=create_window))
+    orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=Base)
+    orca.ExecutionResult = types.SimpleNamespace(success=lambda *a: "success")
+    orca.base = object
+    orca.plugin = lambda cls: cls
+    orca.register_capability = lambda cls: None
+    sys.modules["orca"] = orca
+
+
+_install_fake_orca()
+
+from filament_calibrator_any import (I18N, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
+                                     first_float, reading_choices, step_params,
+                                     step_view, FilamentWizard)
+
+
+def check_compute():
+    base = {"filament_flow_ratio": "0.98", "nozzle_temperature": "220"}
+    yolo = compute("flow_yolo", -0.02, base, step_params("flow_yolo", False, base))
+    pass1 = compute("flow_pass1", -2, base, step_params("flow_pass1", False, base))
+    assert yolo == {"filament_flow_ratio": "0.96"}, yolo          # aditiva
+    assert pass1 == {"filament_flow_ratio": "0.96"}, pass1        # 0.98 * 98/100 = 0.9604
+    assert compute("flow_pass1", 5, base, {})["filament_flow_ratio"] == "1.029"
+    assert compute("flow_yolo", 0.05, base, {})["filament_flow_ratio"] == "1.03"
+
+    p = step_params("temp", False, base)
+    assert (p["start"], p["end"]) == (230, 190), p              # PLA, como el diálogo de Orca
+    assert (lambda q: (q["start"], q["end"]))(step_params("temp", False, base, "PETG")) == (250, 230)
+    assert (lambda q: (q["start"], q["end"]))(step_params("temp", False, base, "OTHER")) == (240, 200)  # base 220 + 20, torre de 40
+    assert compute("temp", 215, base, p) == {"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "215"}
+
+    p = step_params("mvs", False, base)
+    assert compute("mvs", 20, base, p) == {"filament_max_volumetric_speed": "12.8"}  # (5+10)*0.85
+    assert compute("mvs", 30, base, p) == {"filament_max_volumetric_speed": "17"}    # tope: (20-5)/0.5 = 30 mm
+    assert compute("mvs", 0, base, p) == {"filament_max_volumetric_speed": "4.2"}    # falla desde la base: 5*0.85
+
+    p = step_params("pa", False, base)
+    assert compute("pa", 0.035, base, p) == {"enable_pressure_advance": "1", "pressure_advance": "0.035"}
+    assert step_params("pa", True, base)["end"] == 1.0
+
+    p = step_params("retraction", False, base)
+    assert compute("retraction", 4.6, base, p) == {"filament_retraction_length": "0.4"}   # floor(4.2)=4 pasos
+    assert compute("retraction", 0.3, base, p) == {"filament_retraction_length": "0"}
+    assert compute("retraction", 21.4, base, p) == {"filament_retraction_length": "2"}   # tope en end
+    pb = step_params("retraction", True, base)
+    assert compute("retraction", 5.4, base, pb) == {"filament_retraction_length": "2"}   # bowden: 1 + 5*0.2
+    assert compute("retraction", 26.4, base, pb) == {"filament_retraction_length": "6"}  # tope bowden: 0.4 + 25 + 1
+
+
+def check_kinds():
+    assert filament_kind("PLA", "Conjure PLA Silk") == "PLA_SILK"
+    assert filament_kind("PLA-Silk") == "PLA_SILK"
+    assert filament_kind("PLA", "ELEGOO PLA") == "PLA"
+    assert filament_kind("PETG") == "PETG" and filament_kind("ASA") == "ABS_ASA"
+    assert filament_kind("PET-CF") == "PET_CF" and filament_kind("PA12-CF") == "PA_CF"
+    assert filament_kind("TPU") == "TPU" and filament_kind("") == "OTHER"
+    assert filament_kind("PA12") == "OTHER" and filament_kind("PETG-CF") == "PET_CF"   # CF decide
+    assert filament_kind("PLA-CF") == "PLA" and filament_kind("pctg") == "PCTG" and filament_kind("Flex") == "TPU"
+    assert step_params("mvs", False, {}, "PLA_SILK")["end"] == 12
+    assert step_params("pa", False, {}, "TPU")["end"] == 0.15
+    assert step_params("pa", True, {}, "TPU")["end"] == 1.0          # bowden manda
+    assert clean('"Generic";"Other"') == "Generic" and clean("PLA,PETG") == "PLA" and clean(None) == ""
+
+
+def check_ranges():
+    base = {"nozzle_temperature": "220"}
+    for step, bad in [("pa", 0.09), ("flow_yolo", 0.06), ("flow_pass2", 1), ("temp", 250), ("retraction", -0.1), ("retraction", 30), ("mvs", 30.5)]:
+        try:
+            compute(step, bad, base, step_params(step, False, base))
+        except ValueError:
+            continue
+        raise AssertionError(f"{step} accepted {bad}")
+    try:
+        compute("retraction", 26.5, base, step_params("retraction", True, base))      # bowden: tope 26.4
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("bowden retraction accepted 26.5")
+
+
+def check_session():
+    s = Session(filament="PLA", slot=1, level="standard", bowden=False,
+                base={"filament_flow_ratio": "1.0", "nozzle_temperature": "210"})
+    for reading in (210, 20, 0.04):
+        s.record(reading)
+    assert s.step == "flow_yolo"
+    s.record(-0.04)                         # Δ 0.04 >= 0.03 -> PA de verificación
+    assert s.steps == ["temp", "mvs", "pa", "flow_yolo", "pa", "retraction"], s.steps
+    s.record(0.03)
+    s.record(0.5)
+    assert s.done and s.values["pressure_advance"] == "0.03"
+    assert s.values["filament_flow_ratio"] == "0.96"
+
+    q = Session(filament="PLA", slot=1, level="quick", bowden=False, base={"filament_flow_ratio": "1.0"})
+    q.record(0.02)
+    q.record(-0.05)
+    assert q.done and q.steps == LEVELS["quick"]  # Rápido no repite PA
+
+    small = Session(filament="PLA", slot=1, level="standard", bowden=False, base={"filament_flow_ratio": "1.0"}, idx=3)
+    small.record(-0.02)                                                   # Δ 0.02 < 0.03: sin PA extra
+    assert small.steps == LEVELS["standard"]
+    t = Session(filament="PLA", slot=1, level="thorough", bowden=False, base={"filament_flow_ratio": "1.0"}, idx=3)
+    t.record(-10)                                                         # Δ 0.1 -> PA extra
+    t.idx += 1                                                            # salta ese PA
+    t.record(-9)                                                          # otro Δ grande: no repite
+    assert t.steps.count("pa") == 2, t.steps
+
+    r = Session.from_json(s.to_json())
+    assert r == s and r is not s
+
+
+def check_extras():
+    assert finish_extras({}, "Def") == ("Def", {})
+    assert finish_extras({"price": "0"}, "Def") == ("Def", {"filament_cost": "0"})        # gratis es válido
+    assert finish_extras({"name": "  ", "price": "", "color": ""}, "Def") == ("Def", {})
+    assert finish_extras({"name": "Mi PLA", "price": "350.5", "color": "#ff8800"}, "Def") == (
+        "Mi PLA", {"filament_cost": "350.5", "default_filament_colour": "#FF8800"})
+    for bad in ({"price": "-1"}, {"price": "abc"}, {"color": "red"}):
+        try:
+            finish_extras(bad, "Def")
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def check_views():
+    p = step_params("temp", False, {}, "PLA")
+    assert reading_choices("temp", p) == [230, 225, 220, 215, 210, 205, 200, 195, 190]
+    assert len(reading_choices("pa", step_params("pa", False, {}))) == 17
+    assert reading_choices("flow_pass2", {}) == list(range(-9, 1))
+    assert reading_choices("flow_pass1", {}) == list(range(-20, 21, 5))
+    assert reading_choices("flow_yolo", {})[0] == -0.05 and len(reading_choices("flow_yolo", {})) == 11
+    assert reading_choices("mvs", step_params("mvs", False, {})) is None
+    assert reading_choices("retraction", step_params("retraction", False, {})) is None
+    for kind in ("PLA", "TPU", "OTHER"):
+        for bowden in (False, True):
+            s = Session(filament="X", slot=1, level="thorough", bowden=bowden, kind=kind,
+                        base={"nozzle_temperature": "210", "filament_flow_ratio": "1"},
+                        steps=["temp", "mvs", "pa", "flow_yolo", "flow_pass1", "flow_pass2", "retraction"])
+            for i in range(len(s.steps)):
+                s.idx = i
+                for lang in ("es", "en"):
+                    v = step_view(s, I18N[lang])
+                    lo, hi = v["min"], v["max"]
+                    assert all(lo - 1e-9 <= c[0] <= hi + 1e-9 for c in v["choices"] or []), (s.step, v["choices"])
+    v = step_view(Session(filament="X", slot=1, level="quick", bowden=False, base={}), I18N["en"])
+    assert v["progress"] == I18N["en"]["step_of"].format(n=1, total=2) and v["can_back"] is False
+    assert v["groups"][0] == {"label": "Extruder type", "radio": "DDE"} and v["dialog"] == "PA Calibration"
+    s = Session(filament="X", slot=1, level="quick", bowden=False, base={}, idx=1)
+    f = step_view(s, I18N["en"])
+    assert f["can_back"] is True and [c[1] for c in f["choices"][4:7]] == ["-0.01", "0", "+0.01"]
+    assert f["groups"][1]["rows"] == [["Top Surface Pattern", "Archimedean Chords", "", "choice"]]
+    assert s.params()["top_surface_pattern"] == "archimedeanchords"
+    rows = v["groups"][2]["rows"]
+    assert [r[0] for r in rows] == ["Start PA", "End PA", "PA step", "Print numbers", "Accelerations", "Speeds"]
+    assert rows[3][3] == "check" and rows[4][1] == "" and rows[5][1] == ""
+    from filament_calibrator_any import PROFILES
+    PROFILES["TPU"]["pa_accelerations"] = "1000,5000"
+    try:
+        p = step_params("pa", False, {}, "TPU")
+        assert p["accelerations"] == "1000,5000" and "speeds" not in p
+    finally:
+        del PROFILES["TPU"]["pa_accelerations"]
+
+
+def check_describe():
+    assert describe({"nozzle_temperature": "215"}, I18N["en"]) == "Nozzle temp 215 °C"
+    assert describe({"enable_pressure_advance": "1", "pressure_advance": "0.04"}, I18N["es"]) == "Pressure advance 0.04"
+    assert describe({"filament_max_volumetric_speed": "10.2", "filament_flow_ratio": "0.96"}, I18N["en"]) == \
+        "Max volumetric speed 10.2 mm³/s · Flow ratio 0.96"
+
+
+def check_overrides():
+    r = {"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "215"}
+    assert apply_overrides(r, {"nozzle_temperature_initial_layer": 220.4}) == \
+        {"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "220"}
+    assert apply_overrides(r, {"pressure_advance": 1}) == r            # clave ajena: se ignora
+    assert apply_overrides({"filament_retraction_length": "0.4"}, {"filament_retraction_length": 0}) == \
+        {"filament_retraction_length": "0"}                              # 0 es un valor válido
+    for bad in ({"nozzle_temperature": -1}, {"nozzle_temperature": "x"}):
+        try:
+            apply_overrides(r, bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    s = Session(filament="X", slot=1, level="standard", bowden=False, base={"filament_flow_ratio": "1"})
+    s.record(215, {"nozzle_temperature_initial_layer": 225})
+    assert s.values["nozzle_temperature"] == "215" and s.values["nozzle_temperature_initial_layer"] == "225"
+    s.idx = 3                                                            # flow_yolo
+    s.record(0.0, {"filament_flow_ratio": 0.95})                         # editado: Δ 0.05 -> PA extra
+    assert s.steps[4] == "pa" and s.values["filament_flow_ratio"] == "0.95"
+
+
+def check_i18n():
+    assert I18N["es"].keys() == I18N["en"].keys()
+    assert first_float("0.98;0.98") == 0.98 and first_float(["1.02"]) == 1.02 and first_float("") == 0.0
+
+
+def talk(*msgs, language="es_MX"):
+    """Una sesión de la ventana: la página manda `msgs`; devuelve lo que el plugin mostró."""
+    FAKE.script, FAKE.language, FAKE.posts = list(msgs), language, []
+    FilamentWizard().execute()
+    return FAKE.posts
+
+
+def screens(posts):
+    return [p["screen"] for p in posts]
+
+
+def check_wizard_start():
+    FAKE.reset()
+    i18n, start = talk({"action": "ready"})
+    assert i18n["lang"] == "es" and i18n["tips"] is True and i18n["t"] is I18N["es"]
+    assert start["catalog"] == {"Conjure": ["Conjure PLA Silk @K1"], "Generic": ["Generic PETG @K1"]}
+    assert (start["vendor"], start["filament"]) == ("Conjure", "Conjure PLA Silk @K1")
+    assert talk({"action": "ready"}, language="en_US")[0]["lang"] == "en"
+
+
+def check_wizard_flow():
+    FAKE.reset()
+    posts = talk({"action": "start", "filament": "Generic PETG @K1", "level": "quick"},
+                 {"action": "preview", "value": 0.04},
+                 {"action": "preview", "value": 9},
+                 {"action": "reading", "value": 0.04, "overrides": {}})
+    assert (FAKE.current, FAKE.selected_slot) == ("Generic PETG @K1", 1)  # start seleccionó el filamento en el slot 1
+    step, ok_preview, bad_preview, after = posts
+    assert step["screen"] == "step" and step["title"] == I18N["es"]["name_pa"]
+    assert "PETG" in step["notice"]
+    assert ok_preview == {"screen": "preview", "fields": [["pressure_advance", I18N["es"]["k_pressure_advance"], "0.04", ""]]}
+    assert bad_preview == {"screen": "preview", "fields": []}       # fuera de rango: sin campos
+    assert FAKE.commits == [(1, {"enable_pressure_advance": "1", "pressure_advance": "0.04"})]
+    assert after["title"] == I18N["es"]["name_flow_yolo"] and after["error"] is False
+    assert after["notice"] == I18N["es"]["applied"].format(step=I18N["es"]["name_pa"], values="Pressure advance 0.04")
+
+    # Se cierra la ventana a mitad: al volver se ofrece retomar.
+    _, resume = talk({"action": "ready"})
+    assert resume == {"screen": "resume", "text": I18N["es"]["resume"].format(filament="Generic PETG @K1", n=2, total=2)}
+    posts = talk({"action": "resume"}, {"action": "back"}, {"action": "reading", "value": 0.05, "overrides": {}},
+                 {"action": "reading", "value": -0.02, "overrides": {}})
+    assert [p["title"] for p in posts[:3]] == [I18N["es"]["name_flow_yolo"], I18N["es"]["name_pa"], I18N["es"]["name_flow_yolo"]]
+    summary = posts[3]
+    assert summary["screen"] == "summary" and summary["color"] == "#FFFFFF"   # PETG sin color válido
+    assert summary["price"] == "-"                                        # sin precio en el perfil
+    assert [r[0] for r in summary["rows"]] == [I18N["es"]["k_pressure_advance"], I18N["es"]["k_filament_flow_ratio"]]
+    assert summary["rows"][1] == [I18N["es"]["k_filament_flow_ratio"], "1", "0.98"]
+
+    FAKE.commits = []
+    done, = talk({"action": "finish", "name": "Mi PETG", "price": "300", "color": "#00ff00"})
+    assert done["screen"] == "done" and "Mi PETG" in done["text"]
+    assert FAKE.commits == [(1, {"pressure_advance": "0.05", "enable_pressure_advance": "1", "filament_flow_ratio": "0.98",
+                                 "filament_cost": "300", "default_filament_colour": "#00FF00"})]
+    assert screens(talk({"action": "ready"})) == ["i18n", "start"]   # sesión cerrada
+
+
+def check_wizard_errors():
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
+    err, = talk({"action": "reading", "value": 999, "overrides": {}})   # fuera de rango
+    assert err["screen"] == "step" and err["error"] is True and err["title"] == I18N["es"]["name_temp"]
+    assert FAKE.commits == []
+    assert screens(talk({"action": "launch"})) == ["step"] and FAKE.posts[0]["error"] is True  # sin tools
+    for bad in ("abc", None, float("nan")):
+        assert talk({"action": "reading", "value": bad})[0]["error"] is True
+    assert FAKE.commits == []
+    # Acción sin sesión: la página espera respuesta -> pantalla de inicio, nunca silencio.
+    talk({"action": "reset"})
+    assert screens(talk({"action": "reset"})) == ["start"]               # reset sin sesión no falla
+    assert screens(talk({"action": "back"})) == ["start"]
+    assert screens(talk({"action": "finish"})) == ["start"]
+    assert talk({"action": "preview", "value": 1}) == []
+    crash, = talk({"action": "start", "level": "quick"})                # falta el filamento, sin sesión
+    assert crash["screen"] == "done" and "filament" in crash["text"]
+    assert screens(talk({"action": "nonsense"})) == ["start"]
+
+
+def check_wizard_tips():
+    FAKE.reset()
+    assert talk({"action": "set_tips", "value": False}) == []
+    assert json.loads(FAKE.config) == {"show_tips": False}
+    assert talk({"action": "ready"})[0]["tips"] is False
+    FAKE.config = "not json"
+    assert talk({"action": "ready"})[0]["tips"] is True              # config corrupta -> defecto
+
+
+def check_wizard_kind():
+    FAKE.reset()
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
+    assert "PLA_SILK" in step["notice"] and step["dialog"] == I18N["es"]["dlg_temp"]
+    FAKE.reset()
+    FAKE.extruder = "Bowden"
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+    step, = talk({"action": "resume"})
+    assert step["groups"][0]["radio"] == "Bowden" and step["max"] == 1.0
+
+
+def check_wizard_auto():
+    """Modo automático (Orca con orca.host.tools): genera, lamina y guarda sin el diálogo."""
+    host = sys.modules["orca"].host
+    calls = []
+
+    def call(name, args):
+        calls.append((name, args))
+        if name == "plate_slice":
+            return {"status": "running", "job": 7}                  # un job -> app_wait
+        if name == "calibration_generate_test" and FAKE.fail:
+            raise RuntimeError("busy")
+        return {"status": "ok"}
+
+    host.tools = types.SimpleNamespace(call=call)
+    try:
+        FAKE.reset()
+        FAKE.fail = False
+        step, = talk({"action": "start", "filament": "Generic PETG @K1", "level": "quick"})
+        assert step["can_launch"] is True
+        ok, = talk({"action": "launch"})
+        assert ok["notice"] == I18N["es"]["auto_ready"] and ok["error"] is False
+        gen = calls[0][1]
+        assert calls[0][0] == "calibration_generate_test" and gen["test"] == "pressure_advance"
+        assert (gen["filament_slot"], gen["silent"], gen["preset_changes"]) == (1, True, "keep")
+        assert [c[0] for c in calls[1:]] == ["plate_slice", "app_wait"] and calls[2][1] == {"for": "job", "job": 7}
+
+        FAKE.fail = True
+        bad, = talk({"action": "launch"})
+        assert bad["notice"] == I18N["es"]["auto_failed"] and bad["error"] is True
+
+        talk({"action": "reading", "value": 0.04, "overrides": {}}, {"action": "reading", "value": 0, "overrides": {}})
+        calls.clear()
+        done, = talk({"action": "finish", "name": "", "price": "", "color": ""})
+        assert calls == [("preset_save", {"type": "filament", "name": "Generic PETG @K1 - calibrado " + date.today().isoformat(),
+                                          "filament_slot": 1})]
+        assert done["text"] == I18N["es"]["saved"].format(name=calls[0][1]["name"])
+    finally:
+        del host.tools
+
+
+if __name__ == "__main__":
+    check_compute()
+    check_kinds()
+    check_ranges()
+    check_session()
+    check_extras()
+    check_views()
+    check_describe()
+    check_overrides()
+    check_i18n()
+    check_wizard_start()
+    check_wizard_flow()
+    check_wizard_errors()
+    check_wizard_tips()
+    check_wizard_kind()
+    check_wizard_auto()
+    print("ok")
