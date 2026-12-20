@@ -25,6 +25,10 @@ jobs:
 
       - name: Tag matches plugin version
         run: |
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "::error::Run this workflow on a tag, not on $GITHUB_REF_TYPE $GITHUB_REF_NAME: push the tag, or in Run workflow pick Use workflow from → Tags → vX.Y.Z"
+            exit 1
+          fi
           version=$(sed -n 's/^# version = "\(.*\)"$/\1/p' filament_calibrator_any.py)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match plugin version $version"
