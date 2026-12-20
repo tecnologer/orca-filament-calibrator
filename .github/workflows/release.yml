@@ -1,10 +1,10 @@
 name: release
 
 # Publicar: subir `version` en la cabecera del plugin, escribir su sección en CHANGELOG.md, commit,
-# push de main y, en un push aparte, `git tag vX.Y.Z && git push origin vX.Y.Z`.
+# push de main y, en un push aparte, `git tag X.Y.Z && git push origin X.Y.Z` (sin v).
 on:
   push:
-    tags: ["v*"]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]   # 0.2.0, como la versión del plugin y del hub
   workflow_dispatch:   # relanzar a mano: Actions → release → Run workflow → elegir el tag en "Use workflow from"
 
 permissions:
@@ -26,11 +26,11 @@ jobs:
       - name: Tag matches plugin version
         run: |
           if [ "$GITHUB_REF_TYPE" != tag ]; then
-            echo "::error::Run this workflow on a tag, not on $GITHUB_REF_TYPE $GITHUB_REF_NAME: push the tag, or in Run workflow pick Use workflow from → Tags → vX.Y.Z"
+            echo "::error::Run this workflow on a tag, not on $GITHUB_REF_TYPE $GITHUB_REF_NAME: push the tag, or in Run workflow pick Use workflow from → Tags → X.Y.Z"
             exit 1
           fi
           version=$(sed -n 's/^# version = "\(.*\)"$/\1/p' filament_calibrator_any.py)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match plugin version $version"
             exit 1
           fi
@@ -41,7 +41,7 @@ jobs:
           sh .github/release-notes.sh > notes.md || true
           prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
           if [ ! -s notes.md ]; then
-            echo "::warning::CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}; using the commit list"
+            echo "::warning::CHANGELOG.md has no section for $GITHUB_REF_NAME; using the commit list"
             git log --no-merges --pretty='- %s (%h)' "${prev:+$prev..}$GITHUB_REF_NAME" > notes.md
           fi
           if [ -n "$prev" ]; then
@@ -63,7 +63,7 @@ jobs:
         run: |
           token=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)
-          metadata=$(jq -n --arg v "${GITHUB_REF_NAME#v}" --rawfile c notes.md '{version: $v, changelog: $c[:4000]}')
+          metadata=$(jq -n --arg v "$GITHUB_REF_NAME" --rawfile c notes.md '{version: $v, changelog: $c[:4000]}')
           status=$(curl -sS -o response.json -w '%{http_code}' -H "Authorization: Bearer $token" \
             --form-string "metadata=$metadata" -F "files=@filament_calibrator_any.py" "$PUBLISH_URL")
           # Solo el estado: los logs de un repo público son públicos.
@@ -71,4 +71,4 @@ jobs:
             echo "::error::OrcaCloud returned $status: $(jq -r '.error // empty' response.json)"
             exit 1
           fi
-          echo "Published ${GITHUB_REF_NAME#v} to OrcaCloud"
+          echo "Published $GITHUB_REF_NAME to OrcaCloud"
