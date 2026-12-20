@@ -6,16 +6,11 @@ Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you 
 
 The UI is in English or Spanish, following Orca's language.
 
-## Screenshots
+## Demo
 
-<p align="center">
-  <img src="assets/screenshots/step-temperature.png" alt="Temperature step: a copy of Orca's Temperature calibration dialog with the values to enter, the tower blocks to pick from with 215 °C selected, and the editable values to save" width="420">
-</p>
+<p align="center"><img src="assets/demo.gif" alt="Demo: pick the filament and level, follow each test with the exact values for Orca's dialog, pick the best result, then review the summary and Basic information and apply the profile" width="100%"></p>
 
-<p align="center">
-  <img src="assets/screenshots/start.png" alt="Start screen: brand and filament selectors and the three levels" width="320">
-  <img src="assets/screenshots/summary.png" alt="Summary: each setting before and after calibration, the profile name, and the editable Basic information fields (type, vendor, color, diameter, density, price and more)" width="320">
-</p>
+[Full-resolution video](assets/demo.mp4)
 
 <details>
 <summary>More steps</summary>
@@ -32,6 +27,8 @@ The UI is in English or Spanish, following Orca's language.
 
 ## What it does
 
+The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
+
 1. **Pick the filament** (brand → filament) and how thorough to be.
 2. **Run each test.** For every step the wizard shows:
    - what the test corrects and how to pick the best value (collapsible tips);
@@ -40,7 +37,7 @@ The UI is in English or Spanish, following Orca's language.
 4. **Values are applied right away,** so the next test prints with them.
 5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it.
 
-You can close the window mid-calibration and resume later.
+Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later.
 
 ### Levels
 
@@ -79,12 +76,22 @@ If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure
 
 ## Install
 
+### From the OrcaCloud plugin hub (recommended)
+
+1. Open the plugin's page, [cloud.orcaslicer.com/p/34413a89aa36](https://cloud.orcaslicer.com/p/34413a89aa36), and click **Subscribe** while signed in to your OrcaCloud account.
+2. In Orca, sign in with the same account, open the main menu (☰) → **Plugins** and click **Refresh**. Filament Calibrator downloads and shows up in the list.
+3. Activate it if its card says so. A **Filament Calibrator** tab appears in Orca's top bar, next to Prepare and Preview.
+
+Updates arrive through the hub.
+
+### Manual install
+
 1. Download `filament_calibrator_any.py`. The `_any` suffix is required: Orca expects plugin filenames to end with an OS/arch target, and `any` means pure Python.
 2. In Orca, open the main menu (☰) → **Plugins**.
 3. Click the **▾** next to *Install plugin* → **Install local plugin**, and pick the file. Don't use *Create plugin*; that's for publishing to the hub.
-4. Run it: press **Space** (or ☰ → **Open Speed Dial**) and search *Filament Calibrator*, or click **Run "Filament Calibrator"** on the plugin's card in the Plugins dialog.
+4. Activate it if its card says so. A **Filament Calibrator** tab appears in Orca's top bar, next to Prepare and Preview. The Speed Dial (**Space**) can also jump to it.
 
-To update, install the file again over the old one.
+To update a manual install, install the file again over the old one.
 
 ### Settings
 

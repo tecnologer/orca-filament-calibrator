@@ -18,6 +18,7 @@ import json
 import math
 import queue
 import re
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -460,7 +461,7 @@ I18N = {
         "col_key": "Ajuste",
         "col_old": "Antes",
         "col_new": "Ahora",
-        "name_label": "Nombre del perfil:",
+        "name_label": "Nombre del perfil",
         "basic_info": "Información básica",
         "b_filament_type": "Tipo",
         "b_filament_vendor": "Marca",
@@ -600,7 +601,7 @@ I18N = {
         "col_key": "Setting",
         "col_old": "Before",
         "col_new": "Now",
-        "name_label": "Profile name:",
+        "name_label": "Profile name",
         "basic_info": "Basic information",
         "b_filament_type": "Type",
         "b_filament_vendor": "Vendor",
@@ -876,7 +877,7 @@ table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .bf input[type=text],.bf input[type=number]{width:100%;min-height:28px}
 .bf input[type=number]{text-align:right;font-variant-numeric:tabular-nums}
 .bf input[type=checkbox]{justify-self:start}
-.bf .full{grid-column:1/-1;margin:0}.bf .error:empty{display:none}
+.bf .full{grid-column:1/-1;margin:0}.bf.name{grid-template-columns:auto 1fr;gap:4px 16px}.bf .error:empty{display:none}
 .bf .color-row{display:flex;gap:6px}.bf .pick{min-width:0;flex:1}
 .swatch{width:16px;height:16px;border-radius:3px;border:1px solid var(--orca-border)}
 .color-row label{font-weight:600}
@@ -1034,8 +1035,9 @@ function viewSummary(m){
   let h=header(T.summary)+`<section class="card"><table><thead><tr><th>${esc(T.col_key)}</th><th>${esc(T.col_old)}</th><th>${esc(T.col_new)}</th></tr></thead><tbody>`;
   for(const r of m.rows)h+=`<tr><td>${esc(r[0])}</td><td class="num">${esc(r[1])}</td><td class="num"><b>${esc(r[2])}</b></td></tr>`;
   h+=`</tbody></table></section>`;
-  h+=`<div class="field"><label for="pname">${esc(T.name_label)}</label><input id="pname" type="text" value="${esc(m.name)}"></div>`;
-  h+=`<fieldset class="basic"><legend>${esc(T.basic_info)}</legend><p class="help">${esc(T.basic_hint)}</p>`;
+  h+=`<fieldset class="basic"><legend>${esc(T.basic_info)}</legend>`;
+  h+=`<div class="bf name"><label for="pname">${esc(T.name_label)}</label><input id="pname" type="text" value="${esc(m.name)}" required></div>`;
+  h+=`<p class="help">${esc(T.basic_hint)}</p>`;
   h+=`<datalist id="types">${m.types.map(t=>`<option value="${esc(t)}">`).join("")}</datalist>`;
   h+=`<datalist id="vendors">${m.vendors.map(t=>`<option value="${esc(t)}">`).join("")}</datalist>`;
   for(const [k,label,kind,v,unit,lo,hi] of m.basic){
@@ -1117,6 +1119,10 @@ send("ready");
 # Capacidad de Orca (solo dentro de Orca)
 # ---------------------------------------------------------------------------
 
+# Icono de la pestaña: 20x20, trazo blanco como las pestañas de Orca. Orca lo carga desde un
+# archivo (nanosvg: sin clipPath), así que se escribe en el storage del plugin.
+TAB_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="7" r="5.8" style="fill:none;stroke:#fff;stroke-width:1.2"/><circle cx="10" cy="7" r="3.7" style="fill:none;stroke:#F0892B;stroke-width:1.6"/><circle cx="10" cy="7" r="1.3" style="fill:#fff"/><path d="M10,12.8V16" style="fill:none;stroke:#F0892B;stroke-width:1.4"/><path d="M2,18.5h16M8,18.5v-4.2h0.8M12,18.5v-4.2h-0.8M15,18.5v-1.3M17,18.5v-1.3" style="fill:none;stroke:#fff;stroke-width:1.1;stroke-linecap:round;stroke-linejoin:round"/></svg>'
+
 if orca is not None:
 
     def _tools():
@@ -1134,14 +1140,22 @@ if orca is not None:
             res = orca.host.tools.call("app_wait", {"for": "job", "job": res["job"]})
         return res
 
-    class FilamentWizard(orca.script.ScriptPluginCapabilityBase):
-        window = None
+    class FilamentWizard(orca.pages.PagesPluginCapabilityBase):
+        """Pestaña fija en la ventana principal de Orca."""
         _q = None
-        _cancelled = False
         _lang = None
 
         def get_name(self):
             return "Filament Calibrator"
+
+        def get_ui(self):
+            return PAGE
+
+        def get_icon(self):
+            path = Path(orca.host.plugin.storage()) / "tab_icon.svg"
+            if not path.exists() or path.read_text() != TAB_ICON:
+                path.write_text(TAB_ICON)
+            return str(path)
 
         def get_default_config(self):
             return dict(DEFAULT_CONFIG)
@@ -1169,23 +1183,32 @@ if orca is not None:
         def _clear(self):
             self._session_file().unlink(missing_ok=True)
 
-        def _on_message(self, msg):
-            # Hilo de UI: único sitio donde app_info() es válido.
+        def on_message(self, msg):
+            # Hilo de UI: único sitio donde app_info() es válido. El trabajo va a un hilo propio
+            # porque begin_update() bloquea mientras Orca selecciona el preset en la UI.
+            if isinstance(msg, str):
+                msg = json.loads(msg)
             if self._lang is None:
                 try:
                     self._lang = lang_of(orca.host.app_info().get("language"))
                 except Exception:
                     self._lang = "en"
+            if self._q is None:
+                self._q = queue.Queue()
+                threading.Thread(target=self._work, name="filament-calibrator", daemon=True).start()
             self._q.put(msg)
 
-        def _post(self, data):
-            if self.window is not None and self.window.is_open():
-                self.window.post(data)
+        def _work(self):
+            # ponytail: un solo hilo para toda la vida de Orca; los mensajes se atienden en orden.
+            while True:
+                msg = self._q.get()
+                try:
+                    self._serve(msg, I18N[self._lang or "en"])
+                finally:
+                    self._q.task_done()
 
-        def on_cancelled(self):
-            self._cancelled = True
-            if self._q is not None:
-                self._q.put(None)
+        def _post(self, data):
+            self.post_message(data)     # thread-safe en Orca (CallAfter)
 
         # -- lectura y escritura de presets (worker) -------------------------
         def _variant(self, slot, tr):
@@ -1366,26 +1389,6 @@ if orca is not None:
                 return True
             except Exception:
                 return False
-
-        # -- entrada ---------------------------------------------------------
-        def execute(self):
-            if self.window is not None and self.window.is_open():
-                return orca.ExecutionResult.success()
-            q = queue.Queue()
-            self._q, self._cancelled = q, False
-            self.window = orca.host.ui.create_window(
-                PAGE, "Filament Calibrator", 560, 640,
-                on_message=self._on_message, on_close=lambda: q.put(None))
-            try:
-                for msg in iter(q.get, None):
-                    if self._cancelled:
-                        break
-                    self._serve(msg, I18N[self._lang or "en"])
-            finally:
-                if self.window.is_open():
-                    self.window.close()
-                self.window = None
-            return orca.ExecutionResult.success()
 
         def _serve(self, msg, tr):
             """Un mensaje; un fallo se muestra en la pantalla actual en vez de romper el bucle."""

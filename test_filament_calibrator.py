@@ -3,7 +3,7 @@
 """Self-check: python test_filament_calibrator.py
 
 Un `orca` falso (catálogo, selección por begin_update, transacciones, storage, ventana)
-deja probar también la capa de Orca: execute() recibe mensajes como los manda la página.
+deja probar también la capa de Orca: on_message() recibe mensajes como los manda la página.
 """
 import json
 import sys
@@ -87,26 +87,10 @@ def _install_fake_orca():
             FAKE.current, FAKE.selected_slot = name, slot
         return Tx(slot)
 
-    class Window:
-        def __init__(self, on_message, on_close):
-            self.open = True
-            self.on_message, self.on_close = on_message, on_close
-
-        def post(self, data):
+    class Page(Base):
+        def post_message(self, data):          # Orca: thread-safe, llega a orca.onMessage de la página
+            json.dumps(data)                    # debe ser serializable a JSON
             FAKE.posts.append(data)
-
-        def is_open(self):
-            return self.open
-
-        def close(self):
-            self.open = False
-
-    def create_window(html, title, w, h, on_message, on_close):
-        win = Window(on_message, on_close)
-        for m in FAKE.script:      # la página manda estos mensajes en orden y luego se cierra
-            on_message(m)
-        on_close()
-        return win
 
     def full_config_value(key):
         if key == "extruder_type":
@@ -130,10 +114,8 @@ def _install_fake_orca():
         preset_bundle=lambda: bundle,
         preset=types.SimpleNamespace(filament=types.SimpleNamespace(begin_update=begin_update)),
         plugin=types.SimpleNamespace(storage=lambda: FAKE.storage),
-        app_info=lambda: {"language": FAKE.language},
-        ui=types.SimpleNamespace(create_window=create_window))
-    orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=Base)
-    orca.ExecutionResult = types.SimpleNamespace(success=lambda *a: "success")
+        app_info=lambda: {"language": FAKE.language})
+    orca.pages = types.SimpleNamespace(PagesPluginCapabilityBase=Page)
     orca.base = object
     orca.plugin = lambda cls: cls
     orca.register_capability = lambda cls: None
@@ -144,7 +126,7 @@ _install_fake_orca()
 
 from filament_calibrator_any import (I18N, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      first_float, reading_choices, step_params,
-                                     step_view, variant_get, variant_index, variant_set, FilamentWizard)
+                                     step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
 
 def check_compute():
@@ -355,9 +337,13 @@ def check_i18n():
 
 
 def talk(*msgs, language="es_MX"):
-    """Una sesión de la ventana: la página manda `msgs`; devuelve lo que el plugin mostró."""
-    FAKE.script, FAKE.language, FAKE.posts = list(msgs), language, []
-    FilamentWizard().execute()
+    """La pestaña se (re)carga y manda `msgs`; devuelve lo que el plugin mostró."""
+    FAKE.language, FAKE.posts = language, []
+    page = FilamentWizard()
+    assert page.get_ui() == PAGE and page.get_name() == "Filament Calibrator"
+    for m in msgs:
+        page.on_message(m)
+    page._q.join()                              # el hilo de trabajo terminó todos los mensajes
     return FAKE.posts
 
 
@@ -473,6 +459,14 @@ def check_wizard_variants():
     assert crash["screen"] == "done" and I18N["es"]["variant_unknown"] in crash["text"] and FAKE.commits == []
 
 
+def check_tab_icon():
+    FAKE.reset()
+    icon = Path(FilamentWizard().get_icon())
+    assert icon.is_absolute() and icon.suffix == ".svg" and icon.parent == Path(FAKE.storage)
+    assert icon.read_text() == TAB_ICON and "clipPath" not in TAB_ICON     # nanosvg no soporta clipPath
+    assert FilamentWizard().get_icon() == str(icon)                        # idempotente
+
+
 def check_wizard_tips():
     FAKE.reset()
     assert talk({"action": "set_tips", "value": False}) == []
@@ -548,6 +542,7 @@ if __name__ == "__main__":
     check_wizard_flow()
     check_wizard_errors()
     check_wizard_tips()
+    check_tab_icon()
     check_variants()
     check_wizard_variants()
     check_wizard_kind()
