@@ -15,6 +15,14 @@ The UI is in English, Spanish or Brazilian Portuguese, following Orca's language
 <details>
 <summary>More steps</summary>
 
+| Next to Prepare | Summary next to Prepare |
+|---|---|
+| <img src="assets/screenshots/panel-step.png" alt="Prepare tab with the temperature tower on the plate and the wizard docked on the right, showing the Temperature step" width="320"> | <img src="assets/screenshots/panel-summary.png" alt="Prepare tab with the wizard docked on the right, showing the calibration summary with the values before and after" width="320"> |
+
+| Start | Temperature |
+|---|---|
+| <img src="assets/screenshots/start.png" alt="Start screen: brand, filament and how thorough to be, with the Open next to Prepare button" width="320"> | <img src="assets/screenshots/step-temperature.png" alt="Temperature step with the dialog values, the chosen block and the values it will save" width="320"> |
+
 | Max volumetric speed | Pressure advance |
 |---|---|
 | <img src="assets/screenshots/step-max-flow.png" alt="Max volumetric speed step with a measured height and the computed value" width="320"> | <img src="assets/screenshots/step-pressure-advance.png" alt="Pressure advance step with the PA Pattern dialog and the PA values to pick from" width="320"> |
@@ -22,6 +30,14 @@ The UI is in English, Spanish or Brazilian Portuguese, following Orca's language
 | Flow ratio | Retraction |
 |---|---|
 | <img src="assets/screenshots/step-flow-ratio.png" alt="Flow ratio step with the YOLO dialog and modifiers from -0.05 to +0.05" width="320"> | <img src="assets/screenshots/step-retraction.png" alt="Retraction step: height measured with calipers turned into a retraction length" width="320"> |
+
+| I have a problem | Original values restored |
+|---|---|
+| <img src="assets/screenshots/start-problem.png" alt="Start screen in I have a problem mode, with the list of print symptoms to pick from" width="320"> | <img src="assets/screenshots/restored.png" alt="Start screen after cancelling, confirming which original values were restored" width="320"> |
+
+| Resume an unfinished calibration | Summary |
+|---|---|
+| <img src="assets/screenshots/resume.png" alt="Filament Calibrator tab offering to resume an unfinished session or start over" width="320"> | <img src="assets/screenshots/summary.png" alt="Calibration summary: each setting before and after, and the profile's Basic information" width="320"> |
 
 </details>
 
@@ -38,6 +54,8 @@ The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
 5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it. Until it is saved, an orange box reminds you that the values are only applied.
 
 Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later.
+
+**Next to Prepare.** Orca's calibration dialogs open in the *Prepare* tab and block the rest of the window, so you can't go back to the wizard's tab to compare values. **Open next to Prepare** (on the start screen and on every step) opens the wizard as a panel beside the 3D view in Prepare. Move it, resize it or float it; Orca remembers where you left it. The tab and the panel show the same thing, and you can answer from either. In Orca 2.5.x switch to Prepare yourself; with `orca.host.tools` the wizard switches for you.
 
 **Changed your mind?** *Cancel* offers **Restore original values**: it puts back the values the filament had before the calibration, for every setting the wizard changed.
 
@@ -92,7 +110,7 @@ Only filament settings are covered. Holes, elephant's foot, cooling and similar 
 ### Guided vs. automatic mode
 
 - **Orca 2.5.x (guided):** plugins can't open the Calibration dialogs. You open each test from the *Calibration* menu, set the values shown and press OK. At the end you press **Save** in Orca.
-- **Orca with `orca.host.tools` (currently master/nightly; automatic):** a *Launch automatically* button generates and slices each test for you, and the profile is saved at the end without the Save step. This path is covered by tests with a fake Orca, but not yet tested in a real nightly.
+- **Orca with `orca.host.tools` (currently master/nightly; automatic):** a *Launch automatically* button generates and slices each test for you, the profile is saved at the end without the Save step, and *Open next to Prepare* also switches to the Prepare tab. This path is covered by tests with a fake Orca, but not yet tested in a real nightly.
 
 ## Install
 
@@ -112,6 +130,12 @@ Updates arrive through the hub.
 4. Activate it if its card says so. A **Filament Calibrator** tab appears in Orca's top bar, next to Prepare and Preview. The Speed Dial (**Space**) can also jump to it.
 
 To update a manual install, install the file again over the old one.
+
+### First run
+
+The first time the tab opens, Orca asks whether Filament Calibrator may **create a thread**. Answer **Yes**: the wizard does its work in a background thread so Orca's window stays responsive.
+
+<img src="assets/screenshots/permission-thread.png" alt="Orca dialog: Plugin Filament Calibrator is requesting permission to create a thread, with Yes and No buttons" width="420">
 
 ### Settings
 
@@ -153,6 +177,7 @@ The release workflow checks that the tag matches the plugin version, runs the te
 ## Limitations
 
 - In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
+- While Orca's calibration dialog is open, the panel next to Prepare can be read but not clicked: the dialog blocks the whole window.
 - The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
 - Not affiliated with the OrcaSlicer project.
