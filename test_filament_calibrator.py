@@ -49,6 +49,7 @@ class FakeOrca:
         self.config = None
         self.storage = tempfile.mkdtemp()
         self.posts = []
+        self.panels = []
 
     def preset(self, name):
         return next(p for p in self.presets if p.label() == name)
@@ -112,7 +113,30 @@ def _install_fake_orca():
         current_filament_presets=lambda: [FAKE.preset(FAKE.current), FAKE.preset("Hidden PLA")],  # slots 1 y 2
         current_printer_preset=lambda: FAKE.printer,
         filaments=Filaments())
+    class Panel:                                # orca.host.ui.create_dock_panel
+        def __init__(self, html, title="OrcaSlicer", width=320, height=480, on_message=None, on_close=None,
+                     dock="right"):
+            self.html, self.dock, self.on_message, self.on_close = html, dock, on_message, on_close
+            self.posts, self.shown, self.open = [], True, True
+            FAKE.panels.append(self)
+
+        def post(self, data):
+            json.dumps(data)
+            if self.open:
+                self.posts.append(data)
+
+        def show(self):
+            self.shown = True
+
+        def is_open(self):
+            return self.open
+
+        def close(self):                        # el usuario cierra el panel
+            self.open = False
+            self.on_close()
+
     orca.host = types.SimpleNamespace(
+        ui=types.SimpleNamespace(create_dock_panel=Panel),
         preset_bundle=lambda: bundle,
         preset=types.SimpleNamespace(filament=types.SimpleNamespace(begin_update=begin_update)),
         plugin=types.SimpleNamespace(storage=lambda: FAKE.storage),
@@ -127,7 +151,7 @@ def _install_fake_orca():
 _install_fake_orca()
 
 from filament_calibrator_any import (I18N, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
-                                     first_float, reading_choices, step_params,
+                                     first_float, reading_choices, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
 
@@ -162,6 +186,48 @@ def check_compute():
     pb = step_params("retraction", True, base)
     assert compute("retraction", 5.4, base, pb) == {"filament_retraction_length": "2"}   # bowden: 1 + 5*0.2
     assert compute("retraction", 26.4, base, pb) == {"filament_retraction_length": "6"}  # tope bowden: 0.4 + 25 + 1
+    assert compute("retraction", 4.4, base, p) == {"filament_retraction_length": "0.4"}   # justo en el borde
+    assert compute("retraction", 4.39, base, p) == {"filament_retraction_length": "0.3"}  # justo antes
+    assert reading_range("retraction", p) == (0, 21.4)
+    assert reading_range("retraction", pb) == (0, 26.4)
+
+
+def check_tower():
+    p = {"start": 0, "end": 0.3, "step": 0.1}
+    assert tower_from_params(p) == ((0, 0), (1.4, 0.1), (2.4, 0.2), (3.4, 0.3), (4.4, 0.3))   # último: tope
+    t = tower_from_params(p)
+    assert tower_range(t) == (0, 4.4)
+    assert [length_at(t, z) for z in (0, 1.39, 1.4, 3.5, 4.4)] == [0, 0, 0.1, 0.3, 0.3]
+
+
+# ponytail: fixture sintético con el formato de GCode.cpp:6853 (v2.5.4); cambiar por líneas
+# reales del spike en Orca. Capas de 0.2 mm, start 0, end 0.3, step 0.1.
+TOWER_GCODE = ["; HEADER_BLOCK_START", "G1 Z0.2"] + [
+    f"; Calib_Retraction_tower: Z_HEIGHT: {z:g}, length:{max(0, int(z - 0.4 + 1e-9)) * 0.1:g}\nG1 X10"
+    for z in (round(0.2 * i, 1) for i in range(1, 23))]
+
+
+def check_tower_gcode():
+    lines = "\n".join(TOWER_GCODE).splitlines(keepends=True)     # como al iterar un archivo
+    p = {"start": 0, "end": 0.3, "step": 0.1}
+    gcode = tower_from_gcode(lines)
+    assert gcode[:4] == tower_from_params(p)[:4]          # mismas secciones que la fórmula
+    # Orca no recorta en end: la capa de la cima (z = 4.4) imprime un paso más.
+    assert gcode[4:] == ((4.4, 0.4),) and length_at(gcode, 4.4) == 0.4
+    assert tower_from_gcode(lines[:-2])[-1] == (4.2, 0.3)   # cima sin sección nueva: marca la altura
+    assert tower_from_gcode(["G1 X0", "; otra cosa"]) == ()
+    assert tower_from_gcode(["; Calib_Retraction_tower: Z_HEIGHT: 0.2, length:0.5"]) == ((0, 0.5), (0.2, 0.5))   # una capa
+
+    # La sesión usa la torre impresa: el usuario tecleó paso 0.2 en vez de 0.1.
+    printed = tower_from_params({"start": 0, "end": 0.6, "step": 0.2})
+    s = Session(filament="PLA", slot=1, level="quick", bowden=False, base={}, steps=["retraction"])
+    assert tower_mismatch(printed, s.params()) and not tower_mismatch(tower_from_params(s.params()), s.params())
+    s.tower = printed
+    s = Session.from_json(s.to_json())                     # sobrevive a cerrar Orca
+    assert s.record(2.5) == {"filament_retraction_length": "0.4"}       # sin la torre: 0.2
+    old = json.loads(Session(filament="PLA", slot=1, level="quick", bowden=False, base={}).to_json())
+    del old["tower"]
+    assert Session.from_json(json.dumps(old)).tower is None             # sesiones de 0.2.0
 
 
 def check_kinds():
@@ -399,6 +465,77 @@ def talk(*msgs, language="es_MX"):
     return FAKE.posts
 
 
+def send(page, *msgs):
+    for m in msgs:
+        page.on_message(m)
+    page._q.join()
+
+
+def check_wizard_dock():
+    FAKE.reset()
+    home = FilamentWizard()
+    send(home, {"action": "ready"}, {"action": "dock"})     # desde la pantalla de inicio, sin calibración
+    start = FAKE.posts[-1]
+    assert len(FAKE.panels) == 1 and start["screen"] == "start" and start["notice"] == I18N["es"]["docked"]
+    FAKE.panels[0].on_message({"action": "ready"})
+    home._q.join()
+    assert screens(FAKE.panels[0].posts[-2:]) == ["i18n", "start"]       # el panel también empieza en el inicio
+    send(home, {"action": "start", "filament": "Generic PETG @K1", "level": "quick"})
+    assert FAKE.panels[0].posts[-1]["screen"] == "step"                  # y sigue la calibración que se inicia
+    FAKE.panels[0].close()
+    send(home, {"action": "reset"})
+
+    FAKE.reset()
+    page = FilamentWizard()
+    send(page, {"action": "start", "filament": "Generic PETG @K1", "level": "quick"}, {"action": "dock"})
+    assert len(FAKE.panels) == 1
+    panel = FAKE.panels[0]
+    assert panel.html == PAGE and panel.dock == "right"
+    tab_step = FAKE.posts[-1]
+    assert tab_step["screen"] == "step" and tab_step["notice"] == I18N["es"]["docked"]
+
+    send(page, {"action": "dock"})                       # ya abierto: lo muestra, no crea otro
+    assert len(FAKE.panels) == 1 and panel.shown
+
+    panel.on_message({"action": "ready"})                # la página del panel cargó
+    page._q.join()
+    i18n, step = panel.posts[-2:]
+    assert i18n["screen"] == "i18n" and i18n["docked"] is True    # sin el botón de abrir
+    assert step["screen"] == "step" and step["title"] == I18N["es"]["name_pa"]   # directo al paso
+    assert FAKE.posts[-1]["screen"] == "step"            # la pestaña muestra lo mismo
+
+    n = len(panel.posts)
+    send(page, {"action": "ready"})                      # la pestaña se recarga con el panel abierto
+    assert FAKE.posts[-2]["screen"] == "i18n" and FAKE.posts[-2]["docked"] is False
+    assert "i18n" not in screens(panel.posts[n:])        # sus textos no van al panel
+
+    panel.on_message('{"action": "resume"}')             # Orca puede entregar texto JSON
+    page._q.join()
+    panel.on_message({"action": "reading", "value": 0.04, "overrides": {}})   # se responde desde el panel
+    page._q.join()
+    assert panel.posts[-1]["title"] == I18N["es"]["name_flow_yolo"] == FAKE.posts[-1]["title"]
+
+    panel.close()
+    n = len(panel.posts)
+    send(page, {"action": "back"})
+    assert len(panel.posts) == n and FAKE.posts[-1]["screen"] == "step"   # cerrado: ya no recibe
+    send(page, {"action": "ready"})
+    assert FAKE.posts[-2]["docked"] is False             # la pestaña sí lleva el botón
+    assert not hasattr(sys.modules["orca"].host, "tools")   # 2.5.x: abrir no intentó cambiar de pestaña
+
+    # Orca con orca.host.tools (master): además de abrir el panel, cambia a Prepare.
+    host, calls = sys.modules["orca"].host, []
+    host.tools = types.SimpleNamespace(call=lambda name, args: calls.append((name, args)) or {"status": "ok"})
+    try:
+        send(page, {"action": "dock"})
+        assert calls == [("view_set", {"tab": "prepare"})] and len(FAKE.panels) == 2
+        host.tools.call = lambda name, args: 1 / 0          # Orca rechaza el cambio: el panel se abre igual
+        send(page, {"action": "dock"})
+        assert FAKE.posts[-1]["notice"] == I18N["es"]["docked"] and FAKE.posts[-1]["error"] is False
+    finally:
+        del host.tools
+
+
 def screens(posts):
     return [p["screen"] for p in posts]
 
@@ -623,6 +760,7 @@ def check_wizard_auto():
         gen = calls[0][1]
         assert calls[0][0] == "calibration_generate_test" and gen["test"] == "pressure_advance"
         assert (gen["filament_slot"], gen["silent"], gen["preset_changes"]) == (1, True, "keep")
+        assert "tower" not in gen                                   # solo argumentos que Orca conoce
         assert [c[0] for c in calls[1:]] == ["plate_slice", "app_wait"] and calls[2][1] == {"for": "job", "job": 7}
 
         FAKE.fail = True
@@ -645,6 +783,8 @@ def check_wizard_auto():
 
 if __name__ == "__main__":
     check_compute()
+    check_tower()
+    check_tower_gcode()
     check_kinds()
     check_ranges()
     check_session()
@@ -668,4 +808,5 @@ if __name__ == "__main__":
     check_wizard_auto()
     check_wizard_problem()
     check_wizard_restore()
+    check_wizard_dock()
     print("ok")

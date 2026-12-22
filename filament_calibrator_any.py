@@ -223,8 +223,8 @@ def reading_range(step, p):
         return (0, (p["end"] - p["start"]) / p["step"])
     if step == "pa":
         return (p["start"], p["end"])
-    if step == "retraction":  # altura en mm: 0.4 de base + 1 mm por paso
-        return (0, round(RETR_BASE + (p["end"] - p["start"]) / p["step"] + 1, 1))
+    if step == "retraction":  # altura en mm sobre la torre
+        return tower_range(retraction_tower(p))
     if step == "flow_yolo":
         return (-0.05, 0.05)
     if step == "flow_pass1":
@@ -239,6 +239,52 @@ def reading_range(step, p):
 def _frange(start, end, inc):
     n = int(round((end - start) / inc))
     return [round(start + i * inc, 4) for i in range(n + 1)]
+
+
+# Torre de retracción: ((z, longitud), ...) ordenada por z. Cada par dice desde qué altura
+# se imprime esa longitud; el último marca la cima de la torre.
+def tower_from_params(p):
+    """La torre que Orca imprime con estos parámetros (GCode.cpp Calib_Retraction_tower:
+    length = start + floor(max(0, z - 0.4)) * step; la base mide 0.4 y cada sección 1 mm)."""
+    lengths = _frange(p["start"], p["end"], p["step"])
+    sections = [(0 if k == 0 else round(RETR_BASE + k, 4), length) for k, length in enumerate(lengths)]
+    return (*sections, (round(RETR_BASE + len(lengths), 4), lengths[-1]))
+
+
+TOWER_LINE = re.compile(r"; Calib_Retraction_tower: Z_HEIGHT: ([\d.]+), length:([\d.]+)")
+
+
+def tower_from_gcode(lines):
+    """La torre que Orca imprimió: lee su comentario por capa (GCode.cpp Calib_Retraction_tower).
+    Sin comentarios -> ()."""
+    layers = [(float(m[1]), float(m[2])) for m in map(TOWER_LINE.match, lines) if m]
+    if not layers:
+        return ()
+    sections = [(0, layers[0][1])]          # la primera longitud vale desde la cama
+    for z, length in layers:
+        if length != sections[-1][1]:
+            sections.append((z, length))
+    top = max(z for z, _ in layers)
+    return tuple(sections) if top == sections[-1][0] else (*sections, (top, sections[-1][1]))
+
+
+def retraction_tower(p):
+    """La torre leída del G-code si la hay; si no, la que dicen los parámetros."""
+    return p.get("tower") or tower_from_params(p)
+
+
+def tower_mismatch(tower, p):
+    """¿La torre impresa difiere de la esperada? Se ignora la cima: Orca no recorta en end."""
+    return any(length_at(tower, z) != length for z, length in tower_from_params(p)[:-1])
+
+
+def tower_range(tower):
+    return (0, tower[-1][0])
+
+
+def length_at(tower, z):
+    """Longitud impresa a la altura z: la de la última sección que empieza en z o por debajo."""
+    return next(length for start, length in reversed(tower) if start <= z)
 
 
 def reading_choices(step, p):
@@ -313,9 +359,8 @@ def compute(step, reading, cur, p):
         return {"filament_flow_ratio": fmt(round(flow + reading, 3))}
     if step in ("flow_pass1", "flow_pass2"):  # multiplicativa
         return {"filament_flow_ratio": fmt(round(flow * (100 + reading) / 100, 3))}
-    if step == "retraction":  # GCode.cpp Calib_Retraction_tower
-        length = p["start"] + math.floor(max(0.0, reading - RETR_BASE) + 1e-9) * p["step"]
-        return {"filament_retraction_length": fmt(round(min(length, p["end"]), 2))}
+    if step == "retraction":
+        return {"filament_retraction_length": fmt(round(length_at(retraction_tower(p), reading), 2))}
     if step == "shrink":  # Orca escala la pieza por 1/contracción: la nueva absorbe el error medido
         lo, hi = BASIC["filament_shrink"][2:]
         shrink = first_float(cur.get("filament_shrink"), 100) * reading / 100
@@ -336,6 +381,7 @@ class Session:
     values: dict = field(default_factory=dict)  # últimos valores calculados
     readings: list = field(default_factory=list)
     pa_rechecked: bool = False
+    tower: tuple | None = None   # torre de retracción leída del G-code
 
     def __post_init__(self):
         if not self.steps:
@@ -353,7 +399,7 @@ class Session:
         return {**self.base, **self.values}
 
     def params(self):
-        return step_params(self.step, self.bowden, self.current(), self.kind)
+        return {**step_params(self.step, self.bowden, self.current(), self.kind), "tower": self.tower}
 
     def record(self, reading, overrides=None):
         """Aplica la lectura al paso actual (con los valores que el usuario editó), avanza
@@ -378,7 +424,10 @@ class Session:
 
     @classmethod
     def from_json(cls, text):
-        return cls(**json.loads(text))
+        data = json.loads(text)
+        if data.get("tower"):   # JSON guarda listas; la torre es una tupla de pares
+            data["tower"] = tuple(map(tuple, data["tower"]))
+        return cls(**data)
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +439,9 @@ I18N = {
         "title": "Calibrador de filamento",
         "purpose_title": "Qué corrige",
         "show_tips": "Mostrar consejos",
+        "btn_dock": "Abrir junto a Prepare",
+        "btn_dock_tip": "Abre estas instrucciones en un panel junto a la vista 3D de la pestaña Prepare, para verlas mientras usas el diálogo de calibración. Ve a Prepare para verlo.",
+        "docked": "Abierto junto a la vista 3D de Prepare: así lo tienes a la vista mientras usas el diálogo de calibración. Puedes moverlo o sacarlo flotando.",
         "how_title": "Cómo elegir el mejor valor",
         "purpose_temp": "Busca la temperatura de boquilla a la que este filamento funde y se une bien entre capas. Demasiado fría: capas débiles, puentes que se caen y subextrusión. Demasiado caliente: hilos, goteo, voladizos caídos y detalles blandos; si pasa el límite del material, el plástico se degrada, la pieza queda frágil y libera más gases durante la extrusión.",
         "purpose_mvs": "Mide cuánto plástico (mm³/s) puede fundir el hotend a esta temperatura. Orca limita la velocidad de impresión a ese valor para que a velocidades altas no haya subextrusión ni capas débiles.",
@@ -552,6 +604,9 @@ I18N = {
         "title": "Filament calibrator",
         "purpose_title": "What this corrects",
         "show_tips": "Show tips",
+        "btn_dock": "Open next to Prepare",
+        "btn_dock_tip": "Opens these instructions in a panel next to the 3D view in the Prepare tab, so you can see them while using the calibration dialog. Switch to Prepare to see it.",
+        "docked": "Opened next to the 3D view in Prepare, so it stays in sight while you use the calibration dialog. You can move it or float it.",
         "how_title": "How to pick the best value",
         "purpose_temp": "Finds the nozzle temperature at which this filament melts and bonds well between layers. Too cold: weak layers, sagging bridges and under-extrusion. Too hot: stringing, oozing, drooping overhangs and soft details; past the material's limit the plastic degrades, parts turn brittle and it releases more fumes during extrusion.",
         "purpose_mvs": "Measures how much plastic (mm³/s) the hotend can melt at this temperature. Orca caps print speed to that value so fast prints do not under-extrude or end up with weak layers.",
@@ -714,6 +769,9 @@ I18N = {
         "title": "Calibrador de filamento",
         "purpose_title": "O que isto corrige",
         "show_tips": "Mostrar dicas",
+        "btn_dock": "Abrir ao lado de Prepare",
+        "btn_dock_tip": "Abre estas instruções em um painel ao lado da vista 3D da aba Prepare, para vê-las enquanto usa o diálogo de calibração. Vá para Prepare para vê-lo.",
+        "docked": "Aberto ao lado da vista 3D em Prepare, para ficar à vista enquanto você usa o diálogo de calibração. Você pode movê-lo ou deixá-lo flutuante.",
         "how_title": "Como escolher o melhor valor",
         "purpose_temp": "Encontra a temperatura do bico em que este filamento derrete e adere bem entre camadas. Fria demais: camadas fracas, pontes que caem e subextrusão. Quente demais: fios, vazamento, saliências caídas e detalhes moles; acima do limite do material o plástico se degrada, a peça fica quebradiça e libera mais gases durante a extrusão.",
         "purpose_mvs": "Mede quanto plástico (mm³/s) o hotend consegue derreter nesta temperatura. O Orca limita a velocidade de impressão a esse valor para que impressões rápidas não tenham subextrusão nem camadas fracas.",
@@ -1195,7 +1253,7 @@ function notice(m){
 const ICON_INFO='<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.5"/></svg>';
 const ICON_HELP='<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.4M12 16.5v.5"/></svg>';
 const CHEVRON='<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
-let TIPS=true;
+let TIPS=true,DOCKED=false;   // DOCKED: esta página es el panel de Prepare
 function tip(cls,icon,title,body){
   return `<details class="tip ${cls}" ${TIPS?"open":""}><summary>${icon}<span>${esc(title)}</span>${CHEVRON}</summary><p>${esc(body)}</p></details>`;
 }
@@ -1204,14 +1262,15 @@ function setTips(v){
   document.querySelectorAll("details.tip").forEach(d=>d.open=v);
   orca.postMessage({action:"set_tips",value:v});
 }
-function header(sub,withTips){
-  const sw=withTips?`<label class="switch"><input type="checkbox" ${TIPS?"checked":""} onchange="setTips(this.checked)"> ${esc(T.show_tips)}</label>`:"";
+function header(sub,withTips,withDock){
+  const sw=(withTips?`<label class="switch"><input type="checkbox" ${TIPS?"checked":""} onchange="setTips(this.checked)"> ${esc(T.show_tips)}</label>`:"")
+    +(withDock&&!DOCKED?`<button class="secondary" title="${esc(T.btn_dock_tip)}" onclick="send('dock')">${esc(T.btn_dock)}</button>`:"");
   return `<div class="top"><h1 tabindex="-1">${esc(T.title)}</h1>${sw}</div>${sub?`<p class="sub">${esc(sub)}</p>`:""}`;
 }
 
 function viewStart(m){
   CAT=m.catalog||{};
-  let h=header();
+  let h=header("",false,true);
   h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
   h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil"></select></div>`;
   h+=`<fieldset class="field" style="border:0;padding:0;margin-top:16px"><legend style="font-weight:600">${esc(T.choose_level)}</legend>`;
@@ -1255,7 +1314,7 @@ function viewDialog(m){
   return h+`<div class="dlg-ok" aria-hidden="true"><span>OK</span></div></div>`;
 }
 function viewStep(m){
-  let h=header(m.progress+" · "+m.title,true);
+  let h=header(m.progress+" · "+m.title,true,true);
   h+=`<ol class="stepper" aria-label="${esc(m.progress)}">`+m.steps.map((s,i)=>`<li class="${i<m.current?"done":i===m.current?"cur":""}" title="${esc(s)}" ${i===m.current?'aria-current="step"':""}><span class="sr">${esc(s)}</span></li>`).join("")+`</ol>`;
   h+=tip("purpose",ICON_INFO,T.purpose_title,m.purpose);
   if(m.measure){
@@ -1379,7 +1438,7 @@ function viewDone(m){
 }
 const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone};
 function render(m){
-  if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
+  if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;DOCKED=m.docked===true;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
   if(m.screen==="preview"){
     const p=$("preview");if(!p)return;
     p.hidden=!m.fields.length;
@@ -1433,6 +1492,7 @@ if orca is not None:
         """Pestaña fija en la ventana principal de Orca."""
         _q = None
         _lang = None
+        _panel = None   # panel acoplado en Prepare (orca.host.ui.create_dock_panel), si está abierto
 
         def get_name(self):
             return "Filament Calibrator"
@@ -1518,7 +1578,22 @@ if orca is not None:
                     self._q.task_done()
 
         def _post(self, data):
+            """Una pantalla va a todas las vistas abiertas: la pestaña y el panel."""
             self.post_message(data)     # thread-safe en Orca (CallAfter)
+            if self._panel is not None:
+                self._panel.post(data)
+
+        def _post_to(self, view, data):
+            """Solo a la vista que preguntó (p. ej. sus textos al cargar)."""
+            (self._panel.post if view == "panel" and self._panel is not None else self.post_message)(data)
+
+        def _from_panel(self, msg):
+            msg = json.loads(msg) if isinstance(msg, str) else msg
+            self.on_message({**msg, "view": "panel"})
+
+        def _panel_closed(self, *_):
+            # Hilo de UI: no tocar _panel aquí; solo el hilo de trabajo lo cambia (en orden).
+            self.on_message({"action": "panel_closed"})
 
         # -- lectura y escritura de presets (worker) -------------------------
         def _variant(self, slot, tr):
@@ -1617,8 +1692,9 @@ if orca is not None:
         # "active" = sin terminar, "done" = terminada. Lo demás -> pantalla de inicio.
         NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
                  "resume": "any", "back": "any", "restore": "any",
-                 "preview": "active", "launch": "active", "reading": "active", "finish": "done"}
-        SILENT = ("preview", "set_tips")  # la página no espera respuesta
+                 "preview": "active", "launch": "active", "reading": "active", "finish": "done",
+                 "dock": None, "panel_closed": None}
+        SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
         def _handle(self, msg, tr):
             action = msg.get("action")
@@ -1631,9 +1707,33 @@ if orca is not None:
                 self._show_start(tr)
 
         def _do_ready(self, msg, s, tr):
-            self._post({"screen": "i18n", "t": tr, "lang": self._lang or "en",
-                        "tips": bool(self._config()["show_tips"])})
-            self._show_start(tr)
+            view = msg.get("view", "tab")
+            self._post_to(view, {"screen": "i18n", "t": tr, "lang": self._lang or "en",
+                                 "tips": bool(self._config()["show_tips"]), "docked": view == "panel"})
+            if view == "panel" and s is not None:
+                self._show_step(s, tr)      # el panel se abre para seguir el paso en curso
+            else:
+                self._show_start(tr)
+
+        def _do_panel_closed(self, msg, s, tr):
+            self._panel = None
+
+        def _do_dock(self, msg, s, tr):
+            if self._panel is None:
+                self._panel = orca.host.ui.create_dock_panel(
+                    PAGE, title=self.get_name(), width=360, height=640, on_message=self._from_panel,
+                    on_close=self._panel_closed, dock="right")
+            else:
+                self._panel.show()
+            if _tools() is not None:    # master/2.6+: llevar al usuario a donde está el panel
+                try:
+                    _call_tool("view_set", {"tab": "prepare"})
+                except Exception:
+                    pass                # sin el cambio de pestaña, el aviso y el tooltip guían
+            if s is None:
+                self._show_start(tr, tr["docked"])
+            else:
+                self._show_step(s, tr, tr["docked"])
 
         def _do_set_tips(self, msg, s, tr):
             self.save_config(json.dumps({**self._config(), "show_tips": bool(msg.get("value"))}))
@@ -1721,7 +1821,8 @@ if orca is not None:
             if _tools() is None:
                 return False
             try:
-                args = dict(s.params())
+                # Solo los parámetros de la prueba: la torre leída es dato nuestro, no de Orca.
+                args = {k: v for k, v in s.params().items() if k != "tower"}
                 args.update(filament_slot=s.slot, silent=True, preset_changes="keep")
                 _call_tool("calibration_generate_test", args)
                 _call_tool("plate_slice", {"plates": "current"})
