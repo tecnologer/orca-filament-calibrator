@@ -57,6 +57,17 @@ No. As of v2.5.4 (14 Dec 2026), Orca has a Calibration menu with individual test
 **K3D calibrators for Orca** — https://github.com/dmitry-sorkin/k3d-orca-plugins
 - Only Max Volumetric Flow is implemented; it generates G-code for the current printer and filament. PA, retraction and accuracy are planned. Not documented as writing presets. 2 stars, 5 commits. Russian README. For Orca 2.5.2 (per search). — [GitHub](https://github.com/dmitry-sorkin/k3d-orca-plugins)
 
+**HackRetraction (FlowHack)** — https://cloud.orcaslicer.com/p/3d2a46e70761 (Orca Cloud plugin hub; added 2026-12-21)
+- Retraction tower only. It generates its own G-code, ported from Karl Johnson's Calibration Generator ([prahjister/Calibration-Generator](https://github.com/prahjister/Calibration-Generator)), instead of using Orca's retraction test. 16 distances around the perimeter, and between height blocks one of retraction speed, nozzle temperature or fan speed varies. — [Orca Cloud](https://cloud.orcaslicer.com/p/3d2a46e70761)
+- (a) Partial: a built-in guide (before printing, how to read the tower, troubleshooting) and a worked example. Single test, no chaining. (c) No: the user reads the tower. (d) No: it reads printer/filament/process profiles to suggest start values and exports G-code (copy or save). "Load GCODE" restores the settings from the parameter table it writes in the G-code header. — [Orca Cloud](https://cloud.orcaslicer.com/p/3d2a46e70761)
+- Klipper: since 0.2.2 it emits `EXCLUDE_OBJECT_DEFINE` before the start macro (for adaptive bed mesh) and fills the macro's temperature variables (`START_PRINT EXTRUDER_TEMP=… BED_TEMP=…`). The author says it was not tested on a Klipper printer. Both were added after a user complained the whole bed was probed. — [Orca Cloud comments](https://cloud.orcaslicer.com/p/3d2a46e70761)
+- Maturity: v0.2.2 (6 Dec 2026), 467 subscribers, 40 likes. All OS. UI in English, Russian, Serbian. Credit to the original project was added only after a user pointed out the copied version number in the G-code. — [Orca Cloud](https://cloud.orcaslicer.com/p/3d2a46e70761)
+
+**FlowSlice AI (FlowHack)** — https://cloud.orcaslicer.com (same author; source FlowHack/flowslice-ai, not checked; added 2026-12-21)
+- Not a calibration tool: an LLM chat tab inside Orca. It sends the plate model statistics, the printer/filament/process profiles (all or only changed keys), start/end G-code and attached photos to a provider of your choice (11 built-in, plus custom OpenAI/Anthropic-compatible) and answers questions about defects, calibration, Klipper and materials. It does not launch tests or write presets (not mentioned). — [Orca Cloud listing](https://cloud.orcaslicer.com) (pasted by the user)
+- Useful for this project: it shows a plugin can read the full active profiles and plate model from Python, and it filters printer credentials (`print_host*`, `printhost_*`, any key containing password/apikey/secret/token) before sending. Comments report that localhost/LAN providers (Ollama) are rejected, that some users get an error on activation, and that GPT-5.x fails because it sends `max_tokens`. — [Orca Cloud listing](https://cloud.orcaslicer.com)
+- Maturity: v0.1.3 (19 Sep 2026), 989 subscribers, 71 likes. Bring-your-own API key, no vendor server.
+
 **Ghostship Orca** — https://github.com/ghostship-io/ghostship-orca
 - Per its search snippet: a local Orca plugin and CLI that builds Ellis-style flow-ratio plates with per-object `print_flow_ratio` overrides. Needs Python 3.12+. The repo returned **404** on 2026-12-19, so it is deleted, renamed or private. — [search result](https://github.com/ghostship-io/ghostship-orca)
 
@@ -79,6 +90,8 @@ No. As of v2.5.4 (14 Dec 2026), Orca has a Calibration menu with individual test
 | PerfectFit | external web/desktop | Yes | No (instructions only) | Yes | Export yes; direct write experimental, Windows only | Not mentioned, no printer control | ~153 stars, active |
 | Filament Lab | Orca 2.5 plugin | Partial (per-test tab) | Own plates (Orca's for retraction) | Yes | Yes (overlay preset) | Not mentioned | Preview, 1 star, Windows only, RU UI |
 | OverCalibrated | Orca 2.5.1+ plugin (hub) | Unknown | Own one-print tests | Yes | Yes ("Apply to Orca", presets not specified) | Not stated; RRF reportedly unsupported | Unknown, "vibe coded" |
+| HackRetraction | Orca plugin (hub) | Partial (built-in guide, one test) | Own retraction G-code (Calibration Generator port) | No | No (exports G-code) | `EXCLUDE_OBJECT_DEFINE` + macro temps, untested on Klipper | v0.2.2, 467 subscribers |
+| FlowSlice AI | Orca plugin (hub), LLM chat | No (Q&A only) | No | No | No | Advice only | v0.1.3, 989 subscribers |
 | K3D Orca plugins | Orca plugin | No | MVS G-code only | ? | Not documented | Not stated | 2 stars |
 | Ghostship Orca | plugin + CLI | No | Flow plates only | ? | ? | ? | Repo 404 |
 | Bridgetown Labs | web page | Yes | No | Yes | No (summary only, no persistence) | No | Static page |
@@ -88,7 +101,7 @@ No. As of v2.5.4 (14 Dec 2026), Orca has a Calibration menu with individual test
 - Because these plugins are very new (Nov–Dec 2026), the landscape may change quickly. Check the Orca Cloud plugin hub again before building.
 
 ### Gaps
-- Full Orca Cloud plugin hub catalogue not browsed; other calibration plugins may exist there.
+- Full Orca Cloud plugin hub catalogue not browsed; other calibration plugins may exist there. HackRetraction and FlowSlice AI were added later (2026-12-21) from pages the user pasted; the FlowSlice AI listing URL and GitHub repo were not checked.
 - OverCalibrated's test list, author, repo and exact preset targets could not be retrieved.
 - Last-commit dates for PerfectFit and K3D were not shown on the fetched pages.
 - Reddit (r/OrcaSlicer, r/klippers) and YouTube were not searched within the tool budget.
