@@ -47,9 +47,9 @@ The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
 
 1. **Pick the filament** (brand → filament) and how thorough to be, or tell it what goes wrong in your prints (see [I have a problem](#i-have-a-problem)).
 2. **Run each test.** For every step the wizard shows:
-   - what the test corrects and how to pick the best value (collapsible tips);
+   - what the test corrects and how to pick the best value (collapsible tips). For the height-measured tests (max flow, retraction) the tip includes a worked example with that step's real values;
    - a copy of Orca's calibration dialog with the exact values to enter, tuned to the filament type. For example, PLA Silk gets a lower max-flow range and TPU a wider PA range.
-3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature.
+3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature. If the reading lands at the end of the range (the whole retraction tower strings, or max flow never failed), an orange note says what to do instead; you can still save.
 4. **Values are applied right away,** so the next test prints with them.
 5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it. Until it is saved, an orange box reminds you that the values are only applied.
 
