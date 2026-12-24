@@ -88,7 +88,7 @@ Only filament settings are covered. Holes, elephant's foot, cooling and similar 
 
 ### Profile settings written
 
-`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`, and `filament_shrink` from *Part size*. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched.
+`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`, `filament_retraction_speed` (only if you edit it in the retraction step), and `filament_shrink` from *Part size*. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched. A retraction setting that was empty in the filament (using the printer's value) is shown as “printer value”, and *Restore original values* leaves it empty again.
 
 ### How values are computed
 
@@ -99,7 +99,7 @@ Only filament settings are covered. Holes, elephant's foot, cooling and similar 
 | Pressure advance | The value printed next to the chosen pattern |
 | Flow ratio YOLO | `current + modifier` |
 | Flow ratio 2-pass | `current × (100 + modifier) / 100` |
-| Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower |
+| Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower. The current retraction speed (the printer's, if the filament has none) is shown for editing; the tower does not test speed. |
 | Part size | `current shrinkage × measured / model size`, kept within Orca's 50–150% |
 
 ## Requirements

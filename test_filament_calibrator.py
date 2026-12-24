@@ -151,7 +151,7 @@ def _install_fake_orca():
 _install_fake_orca()
 
 from filament_calibrator_any import (I18N, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
-                                     first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
+                                     filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
 
@@ -550,6 +550,14 @@ def check_wizard_start():
     assert talk({"action": "ready"}, language="en_US")[0]["lang"] == "en"
     assert talk({"action": "ready"}, language="pt_BR")[0]["t"] is I18N["pt"]
 
+    # El usuario cambia en Orca qué filamentos están activos: la página pide la lista otra vez.
+    FAKE.preset("Generic PETG @K1").is_visible = False
+    FAKE.preset("Hidden PLA").is_visible = True
+    FAKE.current = "Hidden PLA"
+    cat, = talk({"action": "catalog"})
+    assert cat == {"screen": "catalog", "catalog": {"Conjure": ["Conjure PLA Silk @K1", "Hidden PLA"]},
+                   "vendor": "Conjure", "filament": "Hidden PLA"}
+
 
 def check_wizard_flow():
     FAKE.reset()
@@ -735,6 +743,60 @@ def check_wizard_restore():
     assert screens(talk({"action": "restore"})) == ["start"] and FAKE.commits == []  # nada aplicado: nada que restaurar
 
 
+def check_filament_base():
+    class Raising(FakePreset):
+        def config_value(self, key):
+            if key == "pressure_advance":
+                raise KeyError(key)                     # Orca sin la clave: se omite
+            return super().config_value(key)
+    p = Raising("X", {"filament_retraction_length": "0.8,nil", "filament_retraction_speed": "nil,40",
+                      "nozzle_temperature": "nil,210"})
+    base = filament_base(p, 1, FakePreset("K1", {"retraction_speed": "35,30"}))
+    assert (base["filament_retraction_length"], base["filament_retraction_speed"]) == ("nil", "40")
+    assert base["nozzle_temperature"] == "210" and "pressure_advance" not in base and base["retraction_speed"] == "35"
+    assert filament_base(p, 0, FakePreset("K1", {}))["filament_retraction_speed"] == "nil"
+    assert "retraction_speed" not in filament_base(p, 0, FakePreset("K1", {}))   # impresora sin la clave: nada
+    class RaisingPrinter(FakePreset):
+        def config_value(self, key):
+            raise KeyError(key)
+    assert "retraction_speed" not in filament_base(p, 0, RaisingPrinter("K1", {}))   # impresora que lanza: nada
+
+
+def check_wizard_retraction_speed():
+    """Velocidad de retracción opcional: se muestra, solo se escribe si se edita; nil se respeta y se restaura."""
+    def to_retraction(speed=None):
+        FAKE.reset()
+        cfg = FAKE.preset("Conjure PLA Silk @K1").cfg
+        cfg.update({"filament_retraction_length": "nil,0.8", "filament_retraction_speed": "nil,40"})  # columna 0: nil
+        FAKE.printer.cfg["retraction_speed"] = "35"
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["stringing"]},
+             {"action": "reading", "value": 215, "overrides": {}})
+        FAKE.commits = []
+        return cfg
+
+    cfg = to_retraction()
+    base = json.loads((Path(FAKE.storage) / "session.json").read_text())["base"]
+    assert (base["filament_retraction_length"], base["filament_retraction_speed"], base["retraction_speed"]) == ("nil", "nil", "35")
+    pv, = talk({"action": "preview", "value": 3.6})
+    assert [f[0] for f in pv["fields"]] == ["filament_retraction_length", "filament_retraction_speed"]
+    assert pv["fields"][1][2:] == ["35", "mm/s"]                          # nil: se muestra el de la impresora
+    summary, = talk({"action": "reading", "value": 3.6, "overrides": {}})
+    assert list(FAKE.commits[0][1]) == ["filament_retraction_length"]    # sin editar: la velocidad no se escribe
+    assert cfg["filament_retraction_speed"] == "nil,40"
+    old = {r[0]: r[1] for r in summary["rows"]}
+    assert old[I18N["es"]["k_filament_retraction_length"]] == I18N["es"]["printer_value"]   # no "nil mm" ni "0 mm"
+    start, = talk({"action": "restore"})
+    assert cfg["filament_retraction_length"] == "nil,0.8" and cfg["nozzle_temperature"] == "220,225"   # nil vuelve a nil
+    assert I18N["es"]["k_filament_retraction_length"] + " " + I18N["es"]["printer_value"] in start["notice"]
+    assert "nil" not in start["notice"]
+
+    cfg = to_retraction()
+    talk({"action": "reading", "value": 3.6, "overrides": {"filament_retraction_speed": 30}})
+    assert cfg["filament_retraction_speed"] == "30,40"                    # editada: solo la columna activa
+    talk({"action": "restore"})
+    assert cfg["filament_retraction_speed"] == "nil,40"
+
+
 def check_wizard_tips():
     FAKE.reset()
     assert talk({"action": "set_tips", "value": False}) == []
@@ -836,4 +898,6 @@ if __name__ == "__main__":
     check_wizard_restore()
     check_wizard_dock()
     check_example_limit()
+    check_wizard_retraction_speed()
+    check_filament_base()
     print("ok")

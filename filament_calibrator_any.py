@@ -5,7 +5,7 @@
 # name = "Filament Calibrator"
 # description = "Guided per-filament calibration wizard for OrcaSlicer."
 # author = "tecnologer"
-# version = "0.2.2"
+# version = "0.2.3"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 tecnologer
@@ -70,7 +70,12 @@ KEYS = [
     "pressure_advance",
     "filament_flow_ratio",
     "filament_retraction_length",
+    "filament_retraction_speed",
 ]
+# Overrides de filamento que Orca deja en nil ("usa el de la impresora"): se leen y restauran como nil.
+NULLABLE = {"filament_retraction_length", "filament_retraction_speed"}
+# Se muestran para editar, pero solo se escriben si el usuario los cambia.
+OPTIONAL = {"filament_retraction_speed"}
 
 HISTORY_MAX = 30  # calibraciones guardadas en el historial
 DEFAULT_CONFIG = {"show_tips": True}  # consejos abiertos por defecto; se cambia desde el wizard
@@ -364,6 +369,16 @@ def dialog_spec(step, p, bowden, kind):
     raise ValueError(f"unknown step {step}")
 
 
+def _retraction(reading, cur, p):
+    """Longitud de la torre + la velocidad actual para editar (nil: la de la impresora)."""
+    out = {"filament_retraction_length": fmt(round(length_at(retraction_tower(p), reading), 2))}
+    speed = cur.get("filament_retraction_speed")
+    speed = cur.get("retraction_speed") if speed in (None, "", "nil") else speed
+    if speed not in (None, ""):
+        out["filament_retraction_speed"] = speed
+    return out
+
+
 def compute(step, reading, cur, p):
     """Lectura -> {clave: valor serializado}. Lanza ValueError si está fuera de rango."""
     lo, hi = reading_range(step, p)
@@ -382,7 +397,7 @@ def compute(step, reading, cur, p):
     if step in ("flow_pass1", "flow_pass2"):  # multiplicativa
         return {"filament_flow_ratio": fmt(round(flow * (100 + reading) / 100, 3))}
     if step == "retraction":
-        return {"filament_retraction_length": fmt(round(length_at(retraction_tower(p), reading), 2))}
+        return _retraction(reading, cur, p)
     if step == "shrink":  # Orca escala la pieza por 1/contracción: la nueva absorbe el error medido
         lo, hi = BASIC["filament_shrink"][2:]
         shrink = first_float(cur.get("filament_shrink"), 100) * reading / 100
@@ -427,7 +442,8 @@ class Session:
         """Aplica la lectura al paso actual (con los valores que el usuario editó), avanza
         y devuelve los valores nuevos."""
         step, cur = self.step, self.current()
-        result = apply_overrides(compute(step, reading, cur, self.params()), overrides)
+        computed = compute(step, reading, cur, self.params())
+        result = {k: v for k, v in apply_overrides(computed, overrides).items() if k not in OPTIONAL or v != computed[k]}
         if step.startswith("flow") and self.level in ("standard", "thorough") and not self.pa_rechecked:
             delta = abs(first_float(result["filament_flow_ratio"]) - first_float(cur.get("filament_flow_ratio"), 1.0))
             if delta >= PA_RECHECK_FLOW_DELTA:
@@ -474,7 +490,7 @@ I18N = {
         "how_mvs": "Usa un vernier o una regla y mide desde la cama hasta la altura donde la pared empieza a fallar: aparecen huecos, la superficie se vuelve mate o rugosa, o las capas se separan. Escribe esa altura; el plugin calcula el flujo y le resta un 15 % de margen.",
         "how_pa": "Cada patrón tiene su valor impreso al lado. Elige el que tenga la punta de la esquina más definida y el ancho de línea más parejo: sin bulto en la punta ni hueco justo después. Míralo con luz rasante. Si dudas entre dos, elige el menor.",
         "how_flow": "Cada bloque tiene impreso su modificador. Elige el de superficie superior más lisa: pasa el dedo y mírala inclinada contra la luz. Sin surcos ni huecos entre líneas (falta flujo) y sin crestas ni rugosidad (sobra flujo). Si dos empatan, elige el de menor valor.",
-        "how_retraction": "Usa un vernier o una regla y mide desde la cama hasta la altura donde ya no aparecen hilos. Cada milímetro de torre sube la retracción un paso; el plugin calcula la longitud. Si la medida cae justo en un cambio de sección, ajusta el valor en «Se guardará».",
+        "how_retraction": "Usa un vernier o una regla y mide desde la cama hasta la altura donde ya no aparecen hilos. Cada milímetro de torre sube la retracción un paso; el plugin calcula la longitud. Si la medida cae justo en un cambio de sección, ajusta el valor en «Se guardará». La torre de Orca no cambia la velocidad: modifícala solo si ya sabes qué valor usar.",
         "example_retraction": "Ejemplo: con inicio {start} mm y paso {step} mm, si mides {h} mm se guarda {v} mm.",
         "example_mvs": "Ejemplo: con inicio {start} mm³/s y paso {step} mm³/s, si mides {h} mm se guarda {v} mm³/s (ya con el margen).",
         "limit_retraction": "Toda la torre tiene hilos: seca el filamento, baja la temperatura o revisa que la boquilla no gotee antes de alargar la retracción.",
@@ -564,6 +580,8 @@ I18N = {
         "k_pressure_advance": "Pressure advance",
         "k_filament_flow_ratio": "Flow ratio",
         "k_filament_retraction_length": "Retracción",
+        "k_filament_retraction_speed": "Velocidad de retracción",
+        "printer_value": "valor de la impresora",
         "k_filament_cost": "Precio/kg",
         "k_default_filament_colour": "Color",
         "summary": "Resumen de la calibración",
@@ -643,7 +661,7 @@ I18N = {
         "how_mvs": "Use calipers or a ruler and measure from the bed up to the height where the wall starts to fail: gaps appear, the surface turns matte or rough, or layers split. Enter that height; the plugin works out the flow and takes 15% off as a safety margin.",
         "how_pa": "Each pattern has its value printed next to it. Pick the one with the sharpest corner tip and the most even line width: no bulge at the tip and no gap right after it. Look at it under raking light. If torn between two, pick the lower.",
         "how_flow": "Each block has its modifier printed on it. Pick the one with the smoothest top surface: run a finger over it and tilt it against the light. No grooves or gaps between lines (too little flow) and no ridges or roughness (too much flow). If two tie, pick the lower value.",
-        "how_retraction": "Use calipers or a ruler and measure from the bed up to the height where strings stop appearing. Each millimetre of tower adds one retraction step; the plugin works out the length. If the measurement lands right on a section change, adjust the value under \u201cWill save\u201d.",
+        "how_retraction": "Use calipers or a ruler and measure from the bed up to the height where strings stop appearing. Each millimetre of tower adds one retraction step; the plugin works out the length. If the measurement lands right on a section change, adjust the value under \u201cWill save\u201d. Orca's tower does not vary the speed: change it only if you already know which value to use.",
         "example_retraction": "Example: with start {start} mm and step {step} mm, measuring {h} mm saves {v} mm.",
         "example_mvs": "Example: with start {start} mm³/s and step {step} mm³/s, measuring {h} mm saves {v} mm³/s (margin included).",
         "limit_retraction": "The whole tower has strings: dry the filament, lower the temperature or check that the nozzle is not oozing before making the retraction longer.",
@@ -733,6 +751,8 @@ I18N = {
         "k_pressure_advance": "Pressure advance",
         "k_filament_flow_ratio": "Flow ratio",
         "k_filament_retraction_length": "Retraction",
+        "k_filament_retraction_speed": "Retraction speed",
+        "printer_value": "printer value",
         "k_filament_cost": "Price/kg",
         "k_default_filament_colour": "Color",
         "summary": "Calibration summary",
@@ -812,7 +832,7 @@ I18N = {
         "how_mvs": "Use um paquímetro ou uma régua e meça da mesa até a altura em que a parede começa a falhar: aparecem falhas, a superfície fica fosca ou áspera, ou as camadas se separam. Digite essa altura; o plugin calcula o fluxo e desconta 15 % de margem.",
         "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se ficar entre dois, escolha o menor.",
         "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa: passe o dedo e olhe inclinado contra a luz. Sem sulcos nem falhas entre linhas (falta fluxo) e sem cristas nem aspereza (sobra fluxo). Se dois empatarem, escolha o de menor valor.",
-        "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d.",
+        "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d. A torre do Orca não varia a velocidade: altere-a só se você já souber qual valor usar.",
         "example_retraction": "Exemplo: com início {start} mm e passo {step} mm, se você medir {h} mm salva-se {v} mm.",
         "example_mvs": "Exemplo: com início {start} mm³/s e passo {step} mm³/s, se você medir {h} mm salva-se {v} mm³/s (já com a margem).",
         "limit_retraction": "A torre toda tem fios: seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
@@ -902,6 +922,8 @@ I18N = {
         "k_pressure_advance": "Pressure advance",
         "k_filament_flow_ratio": "Flow ratio",
         "k_filament_retraction_length": "Retração",
+        "k_filament_retraction_speed": "Velocidade de retração",
+        "printer_value": "valor da impressora",
         "k_filament_cost": "Preço/kg",
         "k_default_filament_colour": "Cor",
         "summary": "Resumo da calibração",
@@ -1031,6 +1053,7 @@ UNITS = {
     "nozzle_temperature_initial_layer": "°C",
     "filament_max_volumetric_speed": "mm³/s",
     "filament_retraction_length": "mm",
+    "filament_retraction_speed": "mm/s",
     "filament_shrink": "%",
 }
 
@@ -1054,15 +1077,40 @@ def editable_fields(values, tr):
             for k, v in values.items() if k != "enable_pressure_advance"]
 
 
+def config_or_none(preset, key):
+    """Valor serializado de la clave; None si Orca no la tiene (puede lanzar o devolver None)."""
+    try:
+        return preset.config_value(key)
+    except Exception:
+        return None
+
+
+def filament_base(preset, i, printer):
+    """KEYS de la columna i del filamento (nil se queda nil) + retraction_speed de la impresora.
+    Una clave que Orca no tiene se omite."""
+    base = {}
+    for key in KEYS:
+        raw = config_or_none(preset, key)
+        if raw is None:
+            continue
+        raw = variant_get(raw, i).strip()
+        base[key] = "nil" if key in NULLABLE and raw == "nil" else fmt(first_float(raw))
+    # ponytail: primera columna; el wizard ya rechaza impresoras con variantes mezcladas.
+    speed = config_or_none(printer, "retraction_speed")
+    if speed is not None:
+        base["retraction_speed"] = fmt(first_float(speed))
+    return base
+
+
+def show_value(k, v, tr):
+    """Valor con su unidad para mostrar; nil es "valor de la impresora"."""
+    return tr["printer_value"] if v == "nil" else f"{v} {UNITS.get(k, '')}".strip()
+
+
 def describe(values, tr):
     """{clave: valor} -> "Temp. boquilla 215 °C · Flow ratio 0.96" (sin el interruptor de PA)."""
-    parts = []
-    for k, v in values.items():
-        if k == "enable_pressure_advance":
-            continue
-        unit = UNITS.get(k, "")
-        parts.append(f"{tr.get('k_' + k, k)} {v}{' ' + unit if unit else ''}")
-    return " · ".join(parts)
+    return " · ".join(f"{tr.get('k_' + k, k)} {show_value(k, v, tr)}"
+                      for k, v in values.items() if k != "enable_pressure_advance")
 
 
 def profile_name(s, tr):
@@ -1284,6 +1332,19 @@ function send(action,extra){
 }
 const opts=(list,sel)=>list.map(v=>`<option ${v===sel?"selected":""}>${esc(v)}</option>`).join("");
 function fillFil(sel){const l=CAT[$("brand").value]||[];$("fil").innerHTML=opts(l,sel);}
+// Orca no avisa cuando cambian los filamentos activos: al volver a verse, la pantalla de inicio pide la lista.
+let PICKED=false;   // el usuario eligió en los desplegables: se respeta si sigue en la lista
+function askCatalog(){if(last&&last.screen==="start"&&!busy&&document.visibilityState==="visible")orca.postMessage({action:"catalog"});}
+document.addEventListener("visibilitychange",askCatalog);
+window.addEventListener("focus",askCatalog);
+function refreshCatalog(m){
+  const b=$("brand"),f=$("fil");if(!b)return;
+  const keep=PICKED&&(m.catalog[b.value]||[]).includes(f.value);
+  const vendor=keep?b.value:m.vendor,fil=keep?f.value:m.filament;
+  // Sin cambios no se toca: rehacer las opciones cerraría un desplegable que el usuario está abriendo.
+  if(JSON.stringify(m.catalog)===JSON.stringify(CAT)&&b.value===vendor&&f.value===fil)return;
+  CAT=m.catalog;b.innerHTML=opts(Object.keys(CAT),vendor);fillFil(fil);
+}
 function notice(m){
   if(!m.notice)return"";
   return `<div class="notice ${m.error?"err":""}" ${m.error?'role="alert"':""}>${m.error?ICON_ERR:ICON_OK}<span>${esc(m.notice)}</span></div>`;
@@ -1307,10 +1368,10 @@ function header(sub,withTips,withDock){
 }
 
 function viewStart(m){
-  CAT=m.catalog||{};
+  CAT=m.catalog||{};PICKED=false;
   let h=header("",false,true);
-  h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
-  h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil"></select></div>`;
+  h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="PICKED=true;fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
+  h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil" onchange="PICKED=true"></select></div>`;
   h+=`<fieldset class="field" style="border:0;padding:0;margin-top:16px"><legend style="font-weight:600">${esc(T.choose_level)}</legend>`;
   for(const l of ["quick","standard","thorough","problem"])
     h+=`<label class="level"><input type="radio" name="lvl" value="${l}" ${l==="standard"?"checked":""} onchange="toggleSym()"><span>${esc(T["level_"+l])}</span></label>`;
@@ -1481,6 +1542,7 @@ function viewDone(m){
 const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone};
 function render(m){
   if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;DOCKED=m.docked===true;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
+  if(m.screen==="catalog"){if(last&&last.screen==="start")refreshCatalog(m);return;}
   if(m.screen==="preview"){
     const p=$("preview");if(!p)return;
     p.hidden=!m.fields.length;
@@ -1656,12 +1718,7 @@ if orca is not None:
             bundle = orca.host.preset_bundle()
             name = bundle.current_filament_preset_names()[0]
             preset, i = self._variant(1, tr)
-            base = {}
-            for key in KEYS:
-                try:
-                    base[key] = fmt(first_float(variant_get(preset.config_value(key), i)))
-                except Exception:
-                    pass
+            base = filament_base(preset, i, bundle.current_printer_preset())
             for key in BASIC:
                 try:
                     base[key] = basic_display(key, bundle.full_config_value(key))
@@ -1707,8 +1764,7 @@ if orca is not None:
         def _show_step(self, s, tr, notice=None, error=False):
             if s.done:
                 cur = s.base
-                rows = [[tr.get(f"k_{k}", k), f"{cur.get(k, '-')} {UNITS.get(k, '')}".strip(),
-                         f"{v} {UNITS.get(k, '')}".strip()]
+                rows = [[tr.get(f"k_{k}", k), show_value(k, cur.get(k, "-"), tr), show_value(k, v, tr)]
                         for k, v in s.values.items() if k != "enable_pressure_advance"]
                 now = s.current()      # el formulario parte de lo calibrado (p. ej. la contracción)
                 basic = [[k, tr[f"b_{k}"], kind, now.get(k, ""), unit, lo, hi]
@@ -1739,7 +1795,7 @@ if orca is not None:
         NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
                  "resume": "any", "back": "any", "restore": "any",
                  "preview": "active", "launch": "active", "reading": "active", "finish": "done",
-                 "dock": None, "panel_closed": None}
+                 "dock": None, "panel_closed": None, "catalog": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
         def _handle(self, msg, tr):
@@ -1760,6 +1816,11 @@ if orca is not None:
                 self._show_step(s, tr)      # el panel se abre para seguir el paso en curso
             else:
                 self._show_start(tr)
+
+        def _do_catalog(self, msg, s, tr):
+            # Orca 2.5.4 no avisa cuando cambian los filamentos activos: la página pide la lista al volver a verse.
+            cat, vendor, current = self._catalog()
+            self._post_to(msg.get("view", "tab"), {"screen": "catalog", "catalog": cat, "vendor": vendor, "filament": current})
 
         def _do_panel_closed(self, msg, s, tr):
             self._panel = None

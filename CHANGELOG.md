@@ -2,6 +2,12 @@
 
 Each `## <version>` section becomes the notes of that release on GitHub and the changelog on the OrcaCloud plugin hub.
 
+## 0.2.3
+
+- **Fix:** the brand and filament lists now follow the filaments you activate or hide in Orca. Before, they kept the list from when the tab first opened. The start screen reloads the list when you come back to it, and keeps your own pick if it is still there.
+- **Retraction speed (optional):** the retraction step now shows the current retraction speed under *Will save*. If the filament has none, it shows the printer's. It is only written if you change it, to the active nozzle variant. Orca's tower does not test speed, so change it only if you already know which value to use.
+- **Fix:** a retraction length that the filament left to the printer is now kept that way. Before, the wizard read it as 0 mm, so *Restore original values* could write a retraction of 0. It now restores the empty value, and the summary shows “printer value”.
+
 ## 0.2.2
 
 - **Worked example:** in the max flow and retraction steps, *How to pick* now ends with an example built from that step's real values, such as "with start 0 mm and step 0.1 mm, measuring 3.6 mm saves 0.3 mm". The number comes from the same formula the wizard saves with.
