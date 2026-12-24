@@ -5,7 +5,7 @@
 # name = "Filament Calibrator"
 # description = "Guided per-filament calibration wizard for OrcaSlicer."
 # author = "tecnologer"
-# version = "0.2.1"
+# version = "0.2.2"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 tecnologer
@@ -287,6 +287,28 @@ def length_at(tower, z):
     return next(length for start, length in reversed(tower) if start <= z)
 
 
+def reading_limit(step, reading, p):
+    """Clave I18N del aviso si la lectura cae en el extremo del rango; None si no."""
+    if step == "retraction":  # toda la torre tiene hilos: la longitud máxima no los quitó
+        tower = retraction_tower(p)
+        return "limit_retraction" if length_at(tower, reading) == tower[-1][1] else None
+    if step == "mvs":         # no falló dentro del rango
+        return "limit_mvs" if reading >= reading_range(step, p)[1] else None
+    return None
+
+
+EXAMPLE_KEYS = {"retraction": "filament_retraction_length", "mvs": "filament_max_volumetric_speed"}
+
+
+def example_text(step, p, tr):
+    """Ejemplo resuelto con los parámetros del paso (el valor sale de compute()); '' si no aplica."""
+    if step not in EXAMPLE_KEYS:
+        return ""
+    h = RETR_BASE + 3.2 if step == "retraction" else reading_range(step, p)[1] / 2
+    v = compute(step, h, {}, p)[EXAMPLE_KEYS[step]]
+    return tr[f"example_{step}"].format(start=fmt(p["start"]), step=fmt(p["step"]), h=fmt(h), v=v)
+
+
 def reading_choices(step, p):
     """Valores que la pieza imprime (bloques/etiquetas); None si la lectura es continua."""
     if step == "temp":
@@ -453,6 +475,10 @@ I18N = {
         "how_pa": "Cada patrón tiene su valor impreso al lado. Elige el que tenga la punta de la esquina más definida y el ancho de línea más parejo: sin bulto en la punta ni hueco justo después. Míralo con luz rasante. Si dudas entre dos, elige el menor.",
         "how_flow": "Cada bloque tiene impreso su modificador. Elige el de superficie superior más lisa: pasa el dedo y mírala inclinada contra la luz. Sin surcos ni huecos entre líneas (falta flujo) y sin crestas ni rugosidad (sobra flujo). Si dos empatan, elige el de menor valor.",
         "how_retraction": "Usa un vernier o una regla y mide desde la cama hasta la altura donde ya no aparecen hilos. Cada milímetro de torre sube la retracción un paso; el plugin calcula la longitud. Si la medida cae justo en un cambio de sección, ajusta el valor en «Se guardará».",
+        "example_retraction": "Ejemplo: con inicio {start} mm y paso {step} mm, si mides {h} mm se guarda {v} mm.",
+        "example_mvs": "Ejemplo: con inicio {start} mm³/s y paso {step} mm³/s, si mides {h} mm se guarda {v} mm³/s (ya con el margen).",
+        "limit_retraction": "Toda la torre tiene hilos: seca el filamento, baja la temperatura o revisa que la boquilla no gotee antes de alargar la retracción.",
+        "limit_mvs": "La impresora no falló dentro del rango: el valor real puede ser mayor; repite con un rango más alto si lo necesitas.",
         "menu_temp": "Temperatura",
         "menu_mvs": "Flujo máximo (Max flowrate)",
         "menu_pa": "Pressure advance",
@@ -618,6 +644,10 @@ I18N = {
         "how_pa": "Each pattern has its value printed next to it. Pick the one with the sharpest corner tip and the most even line width: no bulge at the tip and no gap right after it. Look at it under raking light. If torn between two, pick the lower.",
         "how_flow": "Each block has its modifier printed on it. Pick the one with the smoothest top surface: run a finger over it and tilt it against the light. No grooves or gaps between lines (too little flow) and no ridges or roughness (too much flow). If two tie, pick the lower value.",
         "how_retraction": "Use calipers or a ruler and measure from the bed up to the height where strings stop appearing. Each millimetre of tower adds one retraction step; the plugin works out the length. If the measurement lands right on a section change, adjust the value under \u201cWill save\u201d.",
+        "example_retraction": "Example: with start {start} mm and step {step} mm, measuring {h} mm saves {v} mm.",
+        "example_mvs": "Example: with start {start} mm³/s and step {step} mm³/s, measuring {h} mm saves {v} mm³/s (margin included).",
+        "limit_retraction": "The whole tower has strings: dry the filament, lower the temperature or check that the nozzle is not oozing before making the retraction longer.",
+        "limit_mvs": "The printer did not fail within the range: the real value may be higher; repeat with a higher range if you need it.",
         "menu_temp": "Temperature",
         "menu_mvs": "Max flowrate",
         "menu_pa": "Pressure advance",
@@ -783,6 +813,10 @@ I18N = {
         "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se ficar entre dois, escolha o menor.",
         "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa: passe o dedo e olhe inclinado contra a luz. Sem sulcos nem falhas entre linhas (falta fluxo) e sem cristas nem aspereza (sobra fluxo). Se dois empatarem, escolha o de menor valor.",
         "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d.",
+        "example_retraction": "Exemplo: com início {start} mm e passo {step} mm, se você medir {h} mm salva-se {v} mm.",
+        "example_mvs": "Exemplo: com início {start} mm³/s e passo {step} mm³/s, se você medir {h} mm salva-se {v} mm³/s (já com a margem).",
+        "limit_retraction": "A torre toda tem fios: seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
+        "limit_mvs": "A impressora não falhou dentro da faixa: o valor real pode ser maior; repita com uma faixa mais alta se precisar.",
         "menu_temp": "Temperatura",
         "menu_mvs": "Fluxo máximo (Max flowrate)",
         "menu_pa": "Pressure advance",
@@ -969,6 +1003,7 @@ def step_view(s, tr):
         "unit": READING_UNITS.get(s.step, ""),
         "purpose": tr[f"purpose_{topic}"],
         "how": tr[f"how_{topic}"],
+        "example": example_text(s.step, p, tr),
         "ask": tr[f"ask_{s.step}"],
         "range": tr["range"].format(min=fmt(lo), max=fmt(hi)),
         "min": lo,
@@ -1140,7 +1175,9 @@ def finish_extras(msg, default_name, base):
 # ---------------------------------------------------------------------------
 
 PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
-:root{--err:#e5484d;--ok:#30a46c;--warn:#f0892b}
+:root{--err:#e5484d;--ok:#30a46c;--warn:#f0892b;
+  /* Texto y bordes: mezclados con el color del texto, oscurecen en tema claro y aclaran en oscuro (≥4.5:1 texto, ≥3:1 borde) */
+  --err-ink:color-mix(in srgb,var(--err) 70%,var(--orca-fg,currentColor));--warn-ink:color-mix(in srgb,var(--warn) 70%,var(--orca-fg,currentColor))}
 *{box-sizing:border-box}
 input{accent-color:var(--orca-accent)}
 th{text-align:left;font-size:13px;color:var(--orca-muted);font-weight:600}
@@ -1155,7 +1192,7 @@ h1{font-size:20px;margin:0}h1:focus{outline:none}h2{font-size:16px;margin:0 0 8p
 .howto{margin:0;padding-left:20px}.howto li{margin:4px 0}
 .params{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px;margin:8px 0}
 .param{border:1px solid var(--orca-border);border-radius:6px;padding:8px;text-align:center}
-.param span{display:block;font-size:12px;color:var(--orca-muted)}
+.param span{display:block;font-size:13px;color:var(--orca-muted)}
 .param b{font-size:18px;font-variant-numeric:tabular-nums}
 .callout{border-left:3px solid var(--orca-accent);padding:8px 12px;margin-top:16px}
 .callout b{display:block}
@@ -1173,7 +1210,7 @@ h1{font-size:20px;margin:0}h1:focus{outline:none}h2{font-size:16px;margin:0 0 8p
 @media (prefers-reduced-motion:reduce){.tip .chev{transition:none}}
 .field{margin-top:16px}.field label{display:block;font-weight:600;margin-bottom:4px}
 .field input[type=number],.field input[type=text],.field select{width:100%;min-height:32px}
-.error{color:var(--err);font-size:13px;margin:4px 0 0;min-height:1.5em}
+.error{color:var(--err-ink);font-size:13px;margin:4px 0 0;min-height:1.5em}
 input[aria-invalid=true]{border-color:var(--err)!important}
 :focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--orca-accent)!important;outline-offset:2px}
 .level{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--orca-border);border-radius:8px;padding:12px;margin-top:8px;cursor:pointer}
@@ -1182,9 +1219,9 @@ input[aria-invalid=true]{border-color:var(--err)!important}
 button{min-height:32px;padding:6px 16px}
 button.secondary{background:transparent;color:var(--orca-fg);border-color:var(--orca-border)}
 button.danger{background:var(--err);border-color:var(--err)}
-.notice{display:flex;gap:8px;align-items:flex-start;margin-top:16px;padding:8px 12px;border-radius:6px;border:1px solid var(--ok)}
+.notice{display:flex;gap:8px;align-items:flex-start;margin-top:12px;padding:8px 12px;border-radius:6px;border:1px solid var(--ok)}
 .notice.err{border-color:var(--err)}
-.notice.warn{border:2px solid var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
+.notice.warn{border:2px solid var(--warn-ink);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
 .sym{border:0;padding:0 0 0 12px;margin:4px 0 0}.sym legend{font-weight:600;margin-top:8px}
 .symopt{display:flex;gap:8px;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin-top:4px}
 .hist{list-style:none;margin:0;padding:0 12px 8px}
@@ -1200,20 +1237,20 @@ table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .bf input[type=text],.bf input[type=number]{width:100%;min-height:28px}
 .bf input[type=number]{text-align:right;font-variant-numeric:tabular-nums}
 .bf input[type=checkbox]{justify-self:start}
-.bf .full{grid-column:1/-1;margin:0}.bf.name{grid-template-columns:auto 1fr;gap:4px 16px}.bf .error:empty{display:none}
+.bf .full,.pf .full{grid-column:1/-1;margin:0}.bf.name{grid-template-columns:auto 1fr;gap:4px 16px}.bf .error:empty,.pf .error:empty{display:none}
 .bf .color-row{display:flex;gap:6px}.bf .pick{min-width:0;flex:1}
 .swatch{width:16px;height:16px;border-radius:3px;border:1px solid var(--orca-border)}
 .color-row label{font-weight:600}
 .dlg{border:1px solid var(--orca-border);border-radius:6px;margin:8px 0;overflow:hidden}
 .dlg-title{padding:6px 12px;border-bottom:1px solid var(--orca-border);font-weight:600;font-size:13px}
 .grp{margin:8px 12px;border:1px solid var(--orca-border);border-radius:4px;padding:4px 12px 8px}
-.grp-l{font-size:12px;color:var(--orca-muted)}
+.grp-l{font-size:13px;color:var(--orca-muted)}
 .radio{display:flex;align-items:center;gap:8px;margin-top:4px;font-weight:600}
 .dot{width:14px;height:14px;border-radius:50%;border:2px solid var(--orca-accent);display:inline-flex;align-items:center;justify-content:center}
 .dot::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--orca-accent)}
 .row{display:grid;grid-template-columns:1fr auto 3.5em;gap:8px;align-items:baseline;margin-top:4px}
 .row b{font-size:16px;font-variant-numeric:tabular-nums;text-align:right}
-.unit{color:var(--orca-muted);font-size:12px}
+.unit{color:var(--orca-muted);font-size:13px}
 .empty{color:var(--orca-muted);text-align:right;font-size:13px}
 .row .box{justify-self:end}
 .check{display:flex;align-items:center;gap:8px;margin:8px 12px}
@@ -1229,15 +1266,16 @@ table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .pf input{width:100%;font-variant-numeric:tabular-nums;text-align:right}
 .dlg-ok{display:flex;justify-content:flex-end;padding:0 12px 12px}
 .dlg-ok span{padding:4px 28px;border-radius:4px;background:var(--orca-accent);color:var(--orca-accent-fg);font-weight:600;outline:2px dashed var(--orca-accent);outline-offset:3px}
-.notice{margin-top:12px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
-</style></head><body><main id="app"></main><script>
+</style></head><body><main id="app"></main><div id="live" class="sr" role="status"></div><script>
 let T={},CAT={},busy=false,last=null;
+// La región viva existe desde el inicio: los lectores no anuncian una región que se inserta ya con texto.
+function announce(t){const l=$("live");l.textContent="";if(t)setTimeout(()=>{l.textContent=t;},100);}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const ICON_OK='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2.5" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 const ICON_ERR='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/></svg>';
-const ICON_WARN='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warn)" stroke-width="2.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>';
+const ICON_WARN='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warn-ink)" stroke-width="2.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>';
 function send(action,extra){
   if(busy)return;               // evita doble envío (doble clic en Siguiente)
   busy=true;
@@ -1248,14 +1286,14 @@ const opts=(list,sel)=>list.map(v=>`<option ${v===sel?"selected":""}>${esc(v)}</
 function fillFil(sel){const l=CAT[$("brand").value]||[];$("fil").innerHTML=opts(l,sel);}
 function notice(m){
   if(!m.notice)return"";
-  return `<div class="notice ${m.error?"err":""}" role="${m.error?"alert":"status"}">${m.error?ICON_ERR:ICON_OK}<span>${esc(m.notice)}</span></div>`;
+  return `<div class="notice ${m.error?"err":""}" ${m.error?'role="alert"':""}>${m.error?ICON_ERR:ICON_OK}<span>${esc(m.notice)}</span></div>`;
 }
 const ICON_INFO='<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.5"/></svg>';
 const ICON_HELP='<svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.4M12 16.5v.5"/></svg>';
 const CHEVRON='<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 let TIPS=true,DOCKED=false;   // DOCKED: esta página es el panel de Prepare
-function tip(cls,icon,title,body){
-  return `<details class="tip ${cls}" ${TIPS?"open":""}><summary>${icon}<span>${esc(title)}</span>${CHEVRON}</summary><p>${esc(body)}</p></details>`;
+function tip(cls,icon,title,body,extra){
+  return `<details class="tip ${cls}" ${TIPS?"open":""}><summary>${icon}<span>${esc(title)}</span>${CHEVRON}</summary><p>${esc(body)}</p>${extra?`<p>${esc(extra)}</p>`:""}</details>`;
 }
 function setTips(v){
   TIPS=v;
@@ -1326,7 +1364,7 @@ function viewStep(m){
     h+=`<li>${esc(T.i_dialog.replace("{dialog}",m.dialog))}${viewDialog(m)}</li>`;
     h+=`<li><b>${esc(T.i_ok)}</b></li><li>${esc(T.i_print)}</li><li>${esc(T.i_measure)}</li></ol><p class="help">${esc(T.keep_changes)}</p>`;
     if(m.can_launch)h+=`<button class="secondary" onclick="send('launch')">${esc(T.btn_launch)}</button>`;
-    h+=`</section>`+tip("how",ICON_HELP,T.how_title,m.how);
+    h+=`</section>`+tip("how",ICON_HELP,T.how_title,m.how,m.example);
     if(m.choices){
       h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="r-err"><legend style="font-weight:600;margin-bottom:4px">${esc(m.ask)}</legend><div class="chips">`;
       h+=m.choices.map(c=>`<label class="chip"><input type="radio" name="r" value="${c[0]}"><span>${esc(c[1])}${m.unit?" "+esc(m.unit):""}</span></label>`).join("");
@@ -1336,7 +1374,7 @@ function viewStep(m){
       h+=`<p class="help" id="r-help">${esc(m.range)}</p><p class="error" id="r-err" aria-live="polite"></p></div>`;
     }
   }
-  h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
+  h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
   h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
   return h;
@@ -1362,8 +1400,9 @@ function validReading(show){
 function overrides(){
   const o={};let ok=true;
   document.querySelectorAll("#preview-v input").forEach(i=>{
-    const bad=i.value.trim()===""||!(parseFloat(i.value)>=0);
+    const empty=i.value.trim()==="",bad=empty||!(parseFloat(i.value)>=0);
     i.setAttribute("aria-invalid",bad?"true":"false");
+    $(i.id+"-err").textContent=bad?(empty?T.err_empty:T.err_range.replace("{min}","0").replace("{max}","∞")):"";
     if(bad)ok=false;else o[i.dataset.key]=parseFloat(i.value);
   });
   return ok?o:null;
@@ -1374,8 +1413,11 @@ function submitReading(){
   if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o});
   else (last.choices?document.querySelector('input[name=r]'):$("r")).focus();
 }
+let OPENER=null;
+function closeConfirm(){$("confirm").innerHTML="";if(OPENER)OPENER.focus();}
 function askCancel(){
-  $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="$('confirm').innerHTML=''">${esc(T.btn_back)}</button><div class="end"><button class="secondary" onclick="send('reset')">${esc(T.btn_keep)}</button><button onclick="send('restore')">${esc(T.btn_restore)}</button></div></div></div>`;
+  OPENER=document.activeElement;
+  $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="closeConfirm()">${esc(T.btn_back)}</button><div class="end"><button class="secondary" onclick="send('reset')">${esc(T.btn_keep)}</button><button onclick="send('restore')">${esc(T.btn_restore)}</button></div></div></div>`;
   $("no").focus();
 }
 function viewSummary(m){
@@ -1391,10 +1433,10 @@ function viewSummary(m){
     const id="b-"+k,attrs=`id="${id}" data-key="${esc(k)}" data-kind="${kind}" aria-describedby="${id}-err"`;
     let ctl;
     if(kind==="bool")ctl=`<input type="checkbox" ${attrs} ${v==="1"?"checked":""}>`;
-    else if(kind==="color")ctl=`<span class="color-row"><button type="button" id="pick" class="pick" onclick="$('color').click()"></button><button type="button" id="clear" class="secondary" onclick="pickColor('')">${esc(T.clear)}</button><input id="color" class="sr" type="color" value="${esc(v||"#FFFFFF")}" tabindex="-1" aria-hidden="true" oninput="pickColor(this.value)"></span>`;
+    else if(kind==="color")ctl=`<span class="color-row"><button type="button" id="pick" class="pick" aria-labelledby="pick-l pick" onclick="$('color').click()"></button><button type="button" id="clear" class="secondary" onclick="pickColor('')">${esc(T.clear)}</button><input id="color" class="sr" type="color" value="${esc(v||"#FFFFFF")}" tabindex="-1" aria-hidden="true" oninput="pickColor(this.value)"></span>`;
     else if(kind==="type"||kind==="text")ctl=`<input type="text" ${attrs} value="${esc(v)}" list="${kind==="type"?"types":"vendors"}" required>`;
     else ctl=`<input type="number" ${attrs} value="${esc(v)}" step="${kind==="int"?1:"any"}" inputmode="decimal" ${lo!==null?`min="${lo}"`:""} ${hi!==null?`max="${hi}"`:""}>`;
-    h+=`<div class="bf"><label for="${kind==="color"?"pick":id}">${esc(label)}</label>${ctl}<span class="unit">${esc(unit)}</span>`;
+    h+=`<div class="bf"><label ${kind==="color"?'id="pick-l" for="pick"':`for="${id}"`}>${esc(label)}</label>${ctl}<span class="unit">${esc(unit)}</span>`;
     if(k==="filament_vendor")h+=`<p class="help full">${esc(T.vendor_hint)}</p>`;
     h+=`<p class="error full" id="${id}-err" aria-live="polite"></p></div>`;
     if(kind==="color")COLOR0=v;
@@ -1434,7 +1476,7 @@ function finish(){
 }
 function viewDone(m){
   const kind=m.error?"err":m.warn?"warn":"",icon=m.error?ICON_ERR:m.warn?ICON_WARN:ICON_OK;
-  return header()+`<div class="notice ${kind}" role="${kind?"alert":"status"}">${icon}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
+  return header()+`<div class="notice ${kind}" ${kind?'role="alert"':""}>${icon}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
 }
 const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone};
 function render(m){
@@ -1442,13 +1484,17 @@ function render(m){
   if(m.screen==="preview"){
     const p=$("preview");if(!p)return;
     p.hidden=!m.fields.length;
-    $("preview-v").innerHTML=m.fields.map(f=>`<div class="pf"><label for="ov-${esc(f[0])}">${esc(f[1])}</label><input id="ov-${esc(f[0])}" data-key="${esc(f[0])}" type="number" min="0" step="any" inputmode="decimal" value="${esc(f[2])}"><span class="unit">${esc(f[3])}</span></div>`).join("");
+    $("preview-v").innerHTML=m.fields.map(f=>{const id="ov-"+esc(f[0]);return `<div class="pf"><label for="${id}">${esc(f[1])}</label><input id="${id}" data-key="${esc(f[0])}" type="number" min="0" step="any" inputmode="decimal" value="${esc(f[2])}" aria-describedby="${id}-err"><span class="unit">${esc(f[3])}</span><p class="error full" id="${id}-err" aria-live="polite"></p></div>`;}).join("");
+    // Solo se reescribe si el aviso cambia: cada tecla repinta la vista previa y no debe repetirlo.
+    const lm=$("preview-limit"),lt=m.limit||"";
+    if(lm.dataset.t!==lt){lm.dataset.t=lt;lm.innerHTML=lt?`<div class="notice warn">${ICON_WARN}<span>${esc(lt)}</span></div>`:"";}
     p.querySelectorAll("input").forEach(i=>i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();}));
     return;
   }
   busy=false;last=m;
   $("app").innerHTML=(VIEWS[m.screen]||(()=>""))(m);
   if(m.screen!=="done"&&m.notice)(document.querySelector(".stepper")||document.querySelector(".sub")||document.querySelector("h1")).insertAdjacentHTML("afterend",notice(m));
+  announce(m.error||m.warn?"":m.screen==="done"?m.text:m.notice);   // los errores y avisos ya son role=alert
   if(m.screen==="start")fillFil(m.filament);
   if(m.screen==="summary")pickColor(COLOR0);
   if(m.screen==="step"){
@@ -1763,10 +1809,13 @@ if orca is not None:
         def _do_preview(self, msg, s, tr):
             # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos.
             try:
-                fields = editable_fields(compute(s.step, float(msg.get("value")), s.current(), s.params()), tr)
+                value, p = float(msg.get("value")), s.params()
+                fields = editable_fields(compute(s.step, value, s.current(), p), tr)
             except (TypeError, ValueError):
-                fields = []
-            self._post({"screen": "preview", "fields": fields})
+                self._post({"screen": "preview", "fields": []})
+                return
+            limit = reading_limit(s.step, value, p)
+            self._post({"screen": "preview", "fields": fields, **({"limit": tr[limit]} if limit else {})})
 
         def _do_launch(self, msg, s, tr):
             ok = self._auto_launch(s)

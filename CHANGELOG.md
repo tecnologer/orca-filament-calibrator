@@ -2,6 +2,18 @@
 
 Each `## <version>` section becomes the notes of that release on GitHub and the changelog on the OrcaCloud plugin hub.
 
+## 0.2.2
+
+- **Worked example:** in the max flow and retraction steps, *How to pick* now ends with an example built from that step's real values, such as "with start 0 mm and step 0.1 mm, measuring 3.6 mm saves 0.3 mm". The number comes from the same formula the wizard saves with.
+- **Limit warning:** when the reading lands at the end of the range, *Will save* shows an orange note. If the whole retraction tower strings, dry the filament, lower the temperature or check for oozing before making retraction longer. If max flow never failed, the real value may be higher: repeat with a higher range. You can still save.
+- **Accessibility:**
+  - A value you edit under *Will save* now says what is wrong, not only turns red.
+  - Error text and warning borders keep their contrast in light and dark themes.
+  - Escape closes the cancel confirmation and returns focus to where you were.
+  - Screen readers now announce "Applied …" notices.
+  - The color button reads out the chosen color.
+  - Small labels are a little larger.
+
 ## 0.2.1
 
 - **Next to Prepare:** Orca's calibration dialog opens in Prepare and blocks the rest of the window. *Open next to Prepare*, on the start screen and on every step, shows the wizard as a panel beside the 3D view, so the values stay in sight while you fill in the dialog. Move it, resize it or float it; Orca remembers where you left it. The tab and the panel show the same thing, and you can answer from either.

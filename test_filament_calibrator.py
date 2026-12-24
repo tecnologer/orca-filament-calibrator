@@ -151,7 +151,7 @@ def _install_fake_orca():
 _install_fake_orca()
 
 from filament_calibrator_any import (I18N, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
-                                     first_float, reading_choices, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
+                                     first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
 
@@ -693,6 +693,32 @@ def check_wizard_problem():
     assert talk({"action": "ready"})[1]["history"] == []                         # historial corrupto: vacío
 
 
+def check_example_limit():
+    """Pasos de altura: ejemplo resuelto con los parámetros reales y aviso en el extremo del rango."""
+    for bowden in (False, True):
+        s = Session(filament="X", slot=1, level="standard", bowden=bowden, base={}, steps=["retraction", "mvs"])
+        for i, key, h in ((0, "filament_retraction_length", 3.6), (1, "filament_max_volumetric_speed", None)):
+            s.idx = i
+            p = s.params()
+            h = h if h is not None else reading_range(s.step, p)[1] / 2
+            for lang in ("es", "en", "pt"):
+                v = step_view(s, I18N[lang])
+                ex = v["example"]
+                assert v["how"] == I18N[lang][f"how_{s.step}"] and compute(s.step, h, {}, p)[key] in ex, (lang, ex)
+                assert fmt(p["start"]) in ex and fmt(p["step"]) in ex and fmt(h) in ex
+            hi = reading_range(s.step, p)[1]
+            assert reading_limit(s.step, hi, p) == f"limit_{s.step}"
+            assert reading_limit(s.step, hi - 1.01, p) is None                 # una sección/unidad abajo
+    assert reading_limit("pa", 0.1, step_params("pa", False, {})) is None
+    pa = step_view(Session(filament="X", slot=1, level="quick", bowden=False, base={}), I18N["en"])
+    assert pa["example"] == ""                                              # sin ejemplo fuera de los pasos de altura
+    FAKE.reset()
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["fast"]})
+    top, below = talk({"action": "preview", "value": step["max"]}, {"action": "preview", "value": step["max"] - 1})
+    assert top["limit"] == I18N["es"]["limit_mvs"] and top["fields"]
+    assert "limit" not in below and below["fields"]
+
+
 def check_wizard_restore():
     FAKE.reset()
     talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"},
@@ -809,4 +835,5 @@ if __name__ == "__main__":
     check_wizard_problem()
     check_wizard_restore()
     check_wizard_dock()
+    check_example_limit()
     print("ok")
