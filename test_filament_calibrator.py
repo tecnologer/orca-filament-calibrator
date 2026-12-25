@@ -6,6 +6,7 @@ Un `orca` falso (catálogo, selección por begin_update, transacciones, storage,
 deja probar también la capa de Orca: on_message() recibe mensajes como los manda la página.
 """
 import json
+import re
 import sys
 import tempfile
 import types
@@ -23,6 +24,9 @@ class FakePreset:
 
     def config_value(self, key):
         return self.cfg.get(key)        # Orca devuelve None si la clave no existe
+
+    def config_keys(self):
+        return list(self.cfg)
 
 
 class FakeOrca:
@@ -44,8 +48,11 @@ class FakeOrca:
         ]
         self.current = current
         self.extruder = "Direct Drive"
-        self.printer = FakePreset("K1", {"printer_extruder_variant": '"Direct Drive Standard"'})
+        self.printer = FakePreset("K1", {"printer_extruder_variant": '"Direct Drive Standard"', "printer_model": "Creality K1",
+                                         "printhost_apikey": "s3cr3t", "print_host": "192.168.1.9"})
         self.commits = []           # [(slot, {clave: valor})]
+        self.bed_type = None        # curr_bed_type del proyecto
+        self.process = FakePreset("0.20mm Standard", {"xy_hole_compensation": "0.05", "xy_contour_compensation": "0"})
         self.config = None
         self.storage = tempfile.mkdtemp()
         self.posts = []
@@ -98,6 +105,10 @@ def _install_fake_orca():
             if isinstance(FAKE.extruder, Exception):
                 raise FAKE.extruder
             return FAKE.extruder
+        if key == "curr_bed_type":
+            if isinstance(FAKE.bed_type, Exception):
+                raise FAKE.bed_type
+            return FAKE.bed_type
         return FAKE.preset(FAKE.current).config_value(key)
 
     class Filaments:
@@ -112,6 +123,7 @@ def _install_fake_orca():
         current_filament_preset_names=lambda: [FAKE.current],
         current_filament_presets=lambda: [FAKE.preset(FAKE.current), FAKE.preset("Hidden PLA")],  # slots 1 y 2
         current_printer_preset=lambda: FAKE.printer,
+        current_process_preset=lambda: FAKE.process,
         filaments=Filaments())
     class Panel:                                # orca.host.ui.create_dock_panel
         def __init__(self, html, title="OrcaSlicer", width=320, height=480, on_message=None, on_close=None,
@@ -140,7 +152,7 @@ def _install_fake_orca():
         preset_bundle=lambda: bundle,
         preset=types.SimpleNamespace(filament=types.SimpleNamespace(begin_update=begin_update)),
         plugin=types.SimpleNamespace(storage=lambda: FAKE.storage),
-        app_info=lambda: {"language": FAKE.language})
+        app_info=lambda: {"language": FAKE.language, "version": "2.5.4", "build": "abc123", "is_signed_in": True})
     orca.pages = types.SimpleNamespace(PagesPluginCapabilityBase=Page)
     orca.base = object
     orca.plugin = lambda cls: cls
@@ -150,7 +162,7 @@ def _install_fake_orca():
 
 _install_fake_orca()
 
-from filament_calibrator_any import (I18N, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
+from filament_calibrator_any import (I18N, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
@@ -290,6 +302,247 @@ def check_session():
 
     r = Session.from_json(s.to_json())
     assert r == s and r is not s
+    assert s.calibrated["pressure_advance"] == ["0.03", "pa"]            # último resultado de cada clave y su paso
+    assert s.calibrated["nozzle_temperature"] == ["210", "temp"]
+    assert {k: v for k, (v, _) in s.calibrated.items()} == s.values
+
+    old = json.loads(q.to_json())
+    del old["calibrated"], old["guide"]                                   # session.json de 0.2.3
+    assert Session.from_json(json.dumps(old)).calibrated == {}
+
+
+def check_redact():
+    cfg = {"printhost_apikey": "k", "print_host": "h", "print_host_webui": "w", "PrintHost_Password": "p",
+           "octoprint_api_key": "a", "cloud_secret": "x", "auth_token": "t", "retraction_length": "0.8", "printer_model": "K1"}
+    assert redact(cfg) == {"retraction_length": "0.8", "printer_model": "K1"}
+    assert len(cfg) == 9                                                  # no muta el original
+
+
+def check_diagnostic():
+    s = Session(filament="PLA X", slot=1, level="quick", bowden=False, base={"pressure_advance": "0.02"})
+    s.record(0.04)
+    text = diagnostic({"version": "2.5.4", "build": "abc", "language": "es_MX", "is_signed_in": True},
+                      ("K1", {"printer_model": "Creality K1", "printhost_apikey": "s3cr3t"}),
+                      ("PLA X", {"nozzle_temperature": "215", "api_key": "k9q7"}), s)
+    for part in ("Filament Calibrator", "2.5.4", "abc", "es_MX", "K1", "Creality K1", "PLA X", "nozzle_temperature",
+                 "215", "pa", "0.04", "quick"):
+        assert part in text, part
+    for secret in ("s3cr3t", "k9q7", "is_signed_in", "printhost_apikey"):
+        assert secret not in text, secret
+    assert "PLA X" in diagnostic({}, ("", {}), ("PLA X", {}), None)       # sin sesión ni datos de Orca
+    version = re.search(r'^# version = "([^"]+)"', Path("filament_calibrator_any.py").read_text(), re.M)[1]
+    assert text.startswith(f"Filament Calibrator {version}\n")           # la versión sale de la cabecera
+
+
+def check_wizard_diagnostic():
+    FAKE.reset()
+    _, _, diag = talk({"action": "ready"}, {"action": "diagnostic"})
+    assert diag["screen"] == "diagnostic"
+    for part in ("2.5.4", "abc123", "K1", "Creality K1", "Conjure PLA Silk @K1", "220,225"):
+        assert part in diag["text"], part
+    for secret in ("s3cr3t", "192.168.1.9", "is_signed_in"):
+        assert secret not in diag["text"], secret
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})
+    diag, = talk({"action": "diagnostic"})
+    assert "[session]" in diag["text"] and "pressure_advance" in diag["text"]
+
+
+def check_drift():
+    assert drift({"nozzle_temperature": "215"}, {"nozzle_temperature": "215.0"}) == []
+    assert drift({"nozzle_temperature": "215"}, {"nozzle_temperature": "200"}) == [("nozzle_temperature", "215", "200")]
+    assert drift({"filament_retraction_length": "nil"}, {"filament_retraction_length": "nil"}) == []
+    assert drift({"filament_retraction_length": "0.8"}, {"filament_retraction_length": "nil"}) == [
+        ("filament_retraction_length", "0.8", "nil")]
+    assert drift({"pressure_advance": "0.04"}, {}) == [("pressure_advance", "0.04", None)]
+    assert same_value(None, None) and not same_value(None, "None") and not same_value("1", "nil")
+    assert not same_value("nil", "1") and same_value(" nil", "nil")
+
+
+def _discard(key="nozzle_temperature", raw="220,225"):
+    """Orca descartó los cambios sin guardar al crear la prueba: el preset vuelve a su valor."""
+    FAKE.preset("Conjure PLA Silk @K1").cfg.update({key: raw, "nozzle_temperature_initial_layer": "225,230"})
+
+
+def check_wizard_drift():
+    es = I18N["es"]
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"},
+         {"action": "reading", "value": 215, "overrides": {}})
+    ok = [*FAKE.commits]
+    assert talk({"action": "reading", "value": 20, "overrides": {}})[0]["title"] == es["name_pa"]   # nada descartado
+    talk({"action": "back"})
+    _discard()
+    FAKE.commits = []
+    mvs = {"action": "reading", "value": 20, "overrides": {}}
+    d, = talk(mvs)
+    assert d["screen"] == "drift" and FAKE.commits == []                 # no registra ni escribe nada
+    assert d["rows"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
+                         [es["k_nozzle_temperature_initial_layer"], "225 °C", "215 °C", es["name_temp"]]]
+    assert d["pending"] == mvs
+    step, = talk({**mvs, "drift": "session"})
+    assert FAKE.commits[0] == (1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "215,230"})
+    assert "filament_max_volumetric_speed" in FAKE.commits[1][1] and step["title"] == es["name_pa"]
+
+    _discard()
+    FAKE.commits = []
+    talk({"action": "reading", "value": 0.04, "overrides": {}, "drift": "current"})
+    assert FAKE.commits == [(1, {"enable_pressure_advance": "1", "pressure_advance": "0.04"})]   # no reescribe 215
+    talk({"action": "reading", "value": 0, "overrides": {}})
+    summary, = talk({"action": "reading", "value": 0.5, "overrides": {}})
+    assert summary["screen"] == "summary"
+    assert summary["rows"][0] == [es["k_nozzle_temperature"], "220 °C", "220 °C"]           # la sesión adoptó el valor de Orca
+    assert summary["unused"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
+                                 [es["k_nozzle_temperature_initial_layer"], "225 °C", "215 °C", es["name_temp"]]]
+    FAKE.commits = []
+    summary, = talk({"action": "use_calibrated"})
+    assert FAKE.commits == [(1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "215,230"})]
+    assert summary["screen"] == "summary" and summary["unused"] == []
+
+    _discard()                                                             # descartado justo antes de guardar
+    FAKE.commits = []
+    form = {r[0]: r[3] for r in summary["basic"]}
+    d, = talk({"action": "finish", "name": "PLA", "basic": form})
+    assert d["screen"] == "drift" and FAKE.commits == []
+    done, = talk({**d["pending"], "drift": "current"})
+    assert done["screen"] == "done" and "215,225" not in str(FAKE.commits)
+
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})
+    del FAKE.preset("Conjure PLA Silk @K1").cfg["pressure_advance"]                  # Orca ya no tiene la clave
+    d, = talk({"action": "reading", "value": 0, "overrides": {}})
+    assert d["rows"][0][1] == "-"
+    summary, = talk({**d["pending"], "drift": "current"})
+    assert es["k_pressure_advance"] not in [r[0] for r in summary["rows"]]          # la sesión la soltó
+    assert summary["unused"][0][:3] == [es["k_pressure_advance"], "-", "0.04"]       # pero el resultado sigue guardado
+
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
+    assert step["screen"] == "step"                                         # sesión nueva: sin valores calibrados viejos
+    s = FilamentWizard()
+    assert s._load().calibrated == {}
+
+
+def check_bed():
+    assert default_plate("High Temp Plate", None) == "smooth"
+    assert default_plate("Textured PEI Plate", None) == "textured"
+    for bed in ("Cool Plate", "", None):
+        assert default_plate(bed, None) is None
+    assert default_plate("", "textured") == "textured"
+    assert default_plate("High Temp Plate", "textured") == "smooth"                 # la placa de Orca gana
+    assert default_plate(None, "glass") is None
+
+    cur = {"hot_plate_temp": "65", "hot_plate_temp_initial_layer": "70", "textured_plate_temp": "60",
+           "textured_plate_temp_initial_layer": "60"}
+    p = step_params("bed", False, cur, "PLA")
+    assert p == {"plates": {"smooth": 65.0, "textured": 60.0}, "floor": 45}
+    smooth = {**p, "plate": "smooth"}
+    assert reading_range("bed", smooth) == (45, 65)
+    assert reading_range("bed", {**p, "plate": "textured"}) == (45, 60)
+    assert reading_range("bed", p) == (45, 65)                                        # sin placa: todas las admitidas
+    assert compute("bed", 60, cur, smooth) == {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "65"}  # misma baja
+    assert compute("bed", 55, cur, {**p, "plate": "textured"}) == {"textured_plate_temp": "55",
+                                                                   "textured_plate_temp_initial_layer": "55"}
+    assert step_params("bed", False, {"hot_plate_temp": "80"}, "PETG")["floor"] == 60
+    assert step_params("bed", False, {"hot_plate_temp": "80"}, "PETG")["plates"]["textured"] == 0     # sin la clave: 0
+    petg = step_params("bed", False, {"hot_plate_temp": "90", "textured_plate_temp": "0"}, "PETG")
+    assert reading_range("bed", petg) == (70, 90)                                     # la placa en 0 no abre el rango
+    assert reading_range("bed", step_params("bed", False, {}, "PLA")) == (45, 0)        # ninguna admitida: vacío
+    assert compute("bed", 60, {"hot_plate_temp": "65"}, smooth) == {"hot_plate_temp": "60",
+                                                                    "hot_plate_temp_initial_layer": "60"}  # sin capa inicial
+    assert plate_view("smooth", 1, 45, I18N["en"])["unsupported"] is False
+    assert plate_view("smooth", 0, 45, I18N["en"])["unsupported"] is True
+    assert reading_range("bed", {**step_params("bed", False, {"hot_plate_temp": "90"}, "PETG"), "plate": "smooth"}) == (70, 90)
+    no_smooth = step_params("bed", False, {"hot_plate_temp": "0", "textured_plate_temp": "60"}, "PLA")
+    for value, params in ((70, smooth), (40, smooth), (55, {**no_smooth, "plate": "smooth"}), (55, {**p, "plate": "glass"})):
+        try:
+            compute("bed", value, cur, params)
+        except ValueError:
+            continue
+        raise AssertionError((value, params))
+
+
+def check_wizard_bed():
+    es = I18N["es"]
+    FAKE.reset()
+    FAKE.preset("Conjure PLA Silk @K1").cfg.update({"hot_plate_temp": "65", "hot_plate_temp_initial_layer": "70",
+                                                    "textured_plate_temp": "0", "textured_plate_temp_initial_layer": "0"})
+    FAKE.bed_type = "Textured PEI Plate"
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["sticks"]})
+    assert step["title"] == es["name_bed"] and step["can_launch"] is False and "dialog" not in step
+    assert step["plate"] == "textured"                                                # la de la barra de Orca
+    plates = {p["id"]: p for p in step["plates"]}
+    assert plates["smooth"] == {"id": "smooth", "label": es["plate_smooth"], "current": 65.0, "min": 45, "max": 65,
+                                "suggest": 60, "unsupported": False}
+    assert plates["textured"]["unsupported"] is True
+    preview, = talk({"action": "preview", "value": 60, "extra": {"plate": "smooth"}})
+    assert [f[0] for f in preview["fields"]] == ["hot_plate_temp", "hot_plate_temp_initial_layer"]
+    summary, = talk({"action": "reading", "value": 60, "overrides": {}, "extra": {"plate": "smooth"}})
+    assert FAKE.commits == [(1, {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "65"})]
+    assert summary["screen"] == "summary"
+    assert json.loads(Path(FAKE.storage, "prefs.json").read_text()) == {"last_plate": "smooth"}
+    FAKE.commits = []
+    talk({"action": "restore"})
+    assert FAKE.commits == [(1, {"hot_plate_temp": "65", "hot_plate_temp_initial_layer": "70"})]
+
+    FAKE.bed_type = "Cool Plate"                                                      # no es PEI: la última elegida
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["sticks"]})
+    assert step["plate"] == "smooth"
+    FAKE.bed_type = RuntimeError("sin proyecto")                                      # Orca no la da: también la última
+    assert talk({"action": "resume"})[0]["plate"] == "smooth"
+    talk({"action": "reset"})
+    Path(FAKE.storage, "prefs.json").unlink()
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["sticks"]})
+    assert step["plate"] is None                                                      # sin datos: el usuario elige
+    FAKE.commits = []
+    err, = talk({"action": "reading", "value": 60, "overrides": {}})                  # sin placa
+    assert err["error"] is True and FAKE.commits == []
+
+
+def check_xy():
+    assert xy_compensation(20, 9.6) == (0.0, 0.2)
+    assert xy_compensation(20.3, 10) == (-0.15, 0.0)
+    assert xy_compensation(20, 9.6, 0.05, 0.1) == (0.05, 0.3)                        # se suma a lo que ya había
+    assert xy_compensation(18, 8) == (1.0, 1.0) and xy_compensation(22, 12) == (-1.0, -1.0)   # bordes incluidos
+    assert str(xy_compensation(20.008, 10.008)) == "(0.0, 0.0)"                        # sin -0.0
+    for outer, hole in ((17.9, 10), (22.1, 10), (20, 7.9), (20, 12.1)):
+        try:
+            xy_compensation(outer, hole)
+        except ValueError:
+            continue
+        raise AssertionError((outer, hole))
+    assert reading_range("xy", step_params("xy", False, {})) == (8, 12)
+    assert compute("xy", 9.6, {}, {"outer": 20}) == {"xy_contour_compensation": "0", "xy_hole_compensation": "0.2"}
+    s = Session(filament="X", slot=1, level="problem", bowden=False, base={}, steps=["xy"])
+    assert s.record(9.6, None, {"outer": 20.3, "cur_hole": 0.05}) == {}                   # no se escribe
+    assert s.done and s.values == {} and s.calibrated == {}
+    assert s.guide == {"xy_contour_compensation": "-0.15", "xy_hole_compensation": "0.25"}
+
+
+def check_wizard_xy():
+    es = I18N["es"]
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["holes"]})
+    step, = talk({"action": "reading", "value": 99, "overrides": {}})
+    assert step["title"] == es["name_xy"] and step["xy"] is True and step["can_launch"] is False
+    assert step["process"] == {"xy_contour_compensation": 0.0, "xy_hole_compensation": 0.05}
+    assert (step["min"], step["max"]) == (8, 12)
+    preview, = talk({"action": "preview", "value": 9.6, "extra": {"outer": 20.3}})
+    assert preview["guide"] is True and [f[:3] for f in preview["fields"]] == [
+        ["xy_contour_compensation", es["k_xy_contour_compensation"], "-0.15"],
+        ["xy_hole_compensation", es["k_xy_hole_compensation"], "0.25"]]
+    FAKE.commits = []
+    summary, = talk({"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20.3}})
+    assert FAKE.commits == [] and summary["screen"] == "summary"                       # el perfil de proceso no se toca
+    assert summary["guide"] == [[es["k_xy_contour_compensation"], "0 mm", "-0.15 mm"],
+                                [es["k_xy_hole_compensation"], "0.05 mm", "0.25 mm"]]
+    talk({"action": "restore"})
+    assert "xy_hole_compensation" not in str(FAKE.commits)
+    FAKE.process = FakePreset("raro", {"xy_hole_compensation": None})                  # sin valores: se toma 0
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["holes"]})
+    step, = talk({"action": "reading", "value": 99, "overrides": {}})
+    assert step["process"] == {"xy_contour_compensation": 0.0, "xy_hole_compensation": 0.0}
+    FAKE.process = None                                                                # sin preset de proceso
+    assert talk({"action": "resume"})[0]["process"] == {"xy_contour_compensation": 0.0, "xy_hole_compensation": 0.0}
 
 
 def check_extras():
@@ -407,7 +660,10 @@ def check_problem():
     assert steps_for(["corners", "stringing"]) == ["temp", "pa", "retraction"]
     assert steps_for(["layers", "stringing"]) == ["temp", "retraction"]          # sin repetir
     assert steps_for(["size"]) == ["shrink"]
-    assert steps_for(list(SYMPTOMS)) == ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink"]  # todos
+    assert steps_for(list(SYMPTOMS)) == ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink", "xy", "bed"]  # todos
+    assert steps_for(["holes"]) == ["shrink", "xy"]                               # primero la contracción
+    assert steps_for(["sticks"]) == ["bed"]
+    assert steps_for(["sticks", "stringing"]) == ["temp", "retraction", "bed"]
     for bad in ([], None, ["nope"]):
         try:
             steps_for(bad)
@@ -876,6 +1132,15 @@ if __name__ == "__main__":
     check_kinds()
     check_ranges()
     check_session()
+    check_redact()
+    check_diagnostic()
+    check_wizard_diagnostic()
+    check_drift()
+    check_wizard_drift()
+    check_bed()
+    check_wizard_bed()
+    check_xy()
+    check_wizard_xy()
     check_extras()
     check_basic_display()
     check_views()
