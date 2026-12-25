@@ -16,9 +16,11 @@ probarlo con `python test_filament_calibrator.py` fuera de Orca.
 """
 import json
 import math
+import os
 import queue
 import re
 import threading
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -51,6 +53,10 @@ SYMPTOMS = {
     "sticks": ["bed"],
     "holes": ["shrink", "xy"],   # la contracción escala toda la pieza: va primero
 }
+# Modo "Personalizado": el usuario elige entre las pruebas de Exhaustivo. El flujo va en sus dos
+# pasadas juntas: la segunda afina la primera.
+CUSTOM = {"temp": ["temp"], "mvs": ["mvs"], "pa": ["pa"], "flow": ["flow_pass1", "flow_pass2"],
+          "retraction": ["retraction"]}
 GUIDE_STEPS = {"xy"}   # pasos que calculan valores de otro perfil: se muestran, no se escriben
 STEP_ORDER = ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink", "xy", "bed"]
 NO_TEST = {"shrink", "xy", "bed"}   # pasos sin prueba de Orca: se mide o se elige en la página
@@ -69,13 +75,21 @@ XY_KEYS = ("xy_contour_compensation", "xy_hole_compensation")
 SHRINK_RATIO = (80, 120)  # medida real / modelo en %; más de un 20 % no es contracción
 
 
+def _pick(chosen, table, order):
+    """Opciones elegidas -> pruebas, sin repetir y en el orden en que conviene hacerlas."""
+    picked = set(chosen or [])
+    if not picked or not picked <= table.keys():
+        raise ValueError(f"choice: {chosen!r}")
+    wanted = {step for key in picked for step in table[key]}
+    return [step for step in order if step in wanted]
+
+
 def steps_for(symptoms):
-    """Síntomas elegidos -> pruebas, sin repetir y en el orden en que conviene hacerlas."""
-    chosen = set(symptoms or [])
-    if not chosen or not chosen <= SYMPTOMS.keys():
-        raise ValueError(f"symptoms: {symptoms!r}")
-    wanted = {step for sym in chosen for step in SYMPTOMS[sym]}
-    return [step for step in STEP_ORDER if step in wanted]
+    return _pick(symptoms, SYMPTOMS, STEP_ORDER)
+
+
+def custom_steps(tests):
+    return _pick(tests, CUSTOM, LEVELS["thorough"])
 
 # Claves de filamento que el wizard lee como base y puede escribir.
 KEYS = [
@@ -554,14 +568,18 @@ class Session:
         if step in GUIDE_STEPS:     # solo se muestra al final; no toca el perfil
             self.guide.update(result)
             return {}
-        if step.startswith("flow") and self.level in ("standard", "thorough") and not self.pa_rechecked:
-            delta = abs(first_float(result["filament_flow_ratio"]) - first_float(cur.get("filament_flow_ratio"), 1.0))
-            if delta >= PA_RECHECK_FLOW_DELTA:
-                self.steps.insert(self.idx, "pa")   # idx ya apunta al paso siguiente
-                self.pa_rechecked = True
+        if step.startswith("flow"):
+            self._recheck_pa(first_float(result["filament_flow_ratio"]), first_float(cur.get("filament_flow_ratio"), 1.0))
         self.values.update(result)
         self.calibrated.update({k: [v, step] for k, v in result.items()})
         return result
+
+    def _recheck_pa(self, flow, before):
+        """Un cambio grande de flujo mueve la PA: se repite una vez, si la PA ya se calibró en esta sesión."""
+        if (self.level in ("standard", "thorough", "custom") and "pa" in self.steps[:self.idx]
+                and not self.pa_rechecked and abs(flow - before) >= PA_RECHECK_FLOW_DELTA):
+            self.steps.insert(self.idx, "pa")   # idx ya apunta al paso siguiente
+            self.pa_rechecked = True
 
     def back(self):
         self.idx = max(0, self.idx - 1)
@@ -575,6 +593,32 @@ class Session:
         if data.get("tower"):   # JSON guarda listas; la torre es una tupla de pares
             data["tower"] = tuple(map(tuple, data["tower"]))
         return cls(**data)
+
+
+# Identidad de esta instancia de Orca. No sirve el pid: en Flatpak cada instancia tiene su propio
+# espacio de pids y todas se ven como el mismo número.
+INSTANCE = uuid.uuid4().hex[:12]
+_LOCKS = {}   # archivo de bloqueo -> abierto: el bloqueo dura lo que dure la instancia
+
+
+def try_lock(path):
+    """Bloquea `path` sin esperar y lo deja abierto. None si otro proceso lo tiene. El sistema suelta el
+    bloqueo cuando el proceso termina, aunque sea por un cierre inesperado."""
+    f = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+            raise FileNotFoundError(path)      # otra instancia lo borró mientras se bloqueaba
+        return f
+    except OSError:
+        f.close()
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +797,10 @@ I18N = {
         "sym_sticks": "La pieza queda demasiado pegada a la placa PEI y cuesta despegarla",
         "sym_holes": "Los agujeros salen más chicos o las piezas no encajan entre sí",
         "err_symptom": "Elige al menos un problema.",
+        "level_custom": "Personalizado: elige qué pruebas correr",
+        "choose_tests": "¿Qué pruebas quieres correr? Van en el orden de siempre.",
+        "custom_flow": "Flow ratio en 2 pasadas",
+        "err_custom": "Elige al menos una prueba.",
         "name_shrink": "Tamaño de la pieza",
         "purpose_shrink": "Algunos materiales se encogen al enfriarse y las piezas salen más chicas (o más grandes) que el modelo. La contracción (XY) del filamento hace que Orca escale la pieza para compensarlo.",
         "how_shrink": "Usa una pieza con un lado largo y recto: 50 mm o más; cuanto más largo, más precisa la corrección. Mide ese lado con un vernier en varios puntos y usa el promedio. Si el error está solo en los agujeros o en la primera capa, no es contracción: eso se ajusta en el perfil de proceso.",
@@ -964,6 +1012,10 @@ I18N = {
         "sym_sticks": "The part sticks too hard to the PEI plate and is hard to remove",
         "sym_holes": "Holes come out too small or parts do not fit together",
         "err_symptom": "Pick at least one problem.",
+        "level_custom": "Custom: pick which tests to run",
+        "choose_tests": "Which tests do you want to run? They run in the usual order.",
+        "custom_flow": "Flow ratio, 2 passes",
+        "err_custom": "Pick at least one test.",
         "name_shrink": "Part size",
         "purpose_shrink": "Some materials shrink as they cool, so parts come out smaller (or bigger) than the model. The filament's Shrinkage (XY) makes Orca scale the part to make up for it.",
         "how_shrink": "Use a part with a long, straight side: 50 mm or more; the longer, the more precise the fix. Measure that side with calipers at several points and use the average. If only the holes or the first layer are off, it is not shrinkage: that is tuned in the process profile.",
@@ -1175,6 +1227,10 @@ I18N = {
         "sym_sticks": "A peça fica grudada demais na placa PEI e é difícil de soltar",
         "sym_holes": "Os furos saem menores ou as peças não se encaixam",
         "err_symptom": "Escolha pelo menos um problema.",
+        "level_custom": "Personalizado: escolha quais testes rodar",
+        "choose_tests": "Quais testes você quer rodar? Eles seguem a ordem de sempre.",
+        "custom_flow": "Flow ratio em 2 passadas",
+        "err_custom": "Escolha pelo menos um teste.",
         "name_shrink": "Tamanho da peça",
         "purpose_shrink": "Alguns materiais encolhem ao esfriar e as peças saem menores (ou maiores) que o modelo. A contração (XY) do filamento faz o Orca escalar a peça para compensar.",
         "how_shrink": "Use uma peça com um lado longo e reto: 50 mm ou mais; quanto mais longo, mais precisa a correção. Meça esse lado com um paquímetro em vários pontos e use a média. Se o erro estiver só nos furos ou na primeira camada, não é contração: isso se ajusta no perfil de processo.",
@@ -1677,11 +1733,14 @@ function viewStart(m){
   h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="PICKED=true;fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
   h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil" onchange="PICKED=true"></select></div>`;
   h+=`<fieldset class="field" style="border:0;padding:0;margin-top:16px"><legend style="font-weight:600">${esc(T.choose_level)}</legend>`;
-  for(const l of ["quick","standard","thorough","problem"])
+  for(const l of ["quick","standard","thorough","custom","problem"])
     h+=`<label class="level"><input type="radio" name="lvl" value="${l}" ${l==="standard"?"checked":""} onchange="toggleSym()"><span>${esc(T["level_"+l])}</span></label>`;
   h+=`<fieldset id="sym" class="sym" hidden><legend>${esc(T.choose_symptoms)}</legend>`;
   h+=m.symptoms.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="sym" value="${esc(k)}" aria-describedby="sym-err"><span>${esc(l)}</span></label>`).join("");
   h+=`<p class="error" id="sym-err" aria-live="polite"></p></fieldset>`;
+  h+=`<fieldset id="tests" class="sym" hidden><legend>${esc(T.choose_tests)}</legend>`;
+  h+=m.tests.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="test" value="${esc(k)}" checked aria-describedby="test-err"><span>${esc(l)}</span></label>`).join("");
+  h+=`<p class="error" id="test-err" aria-live="polite"></p></fieldset>`;
   h+=`</fieldset><div class="actions"><div class="end"><button onclick="startRun()">${esc(T.btn_start)}</button></div></div>`;
   if(m.history.length){
     h+=`<details class="tip history"><summary>${ICON_INFO}<span>${esc(T.history)} (${m.history.length})</span>${CHEVRON}</summary><ul class="hist">`;
@@ -1691,11 +1750,13 @@ function viewStart(m){
   return h;
 }
 const level=()=>document.querySelector('input[name=lvl]:checked').value;
-function toggleSym(){$("sym").hidden=level()!=="problem";}
+function toggleSym(){$("sym").hidden=level()!=="problem";$("tests").hidden=level()!=="custom";}
+const picked=n=>[...document.querySelectorAll(`input[name=${n}]:checked`)].map(i=>i.value);
 function startRun(){
-  const sym=[...document.querySelectorAll('input[name=sym]:checked')].map(i=>i.value);
-  if(level()==="problem"&&!sym.length){$("sym-err").textContent=T.err_symptom;document.querySelector('input[name=sym]').focus();return;}
-  send('start',{filament:$('fil').value,level:level(),symptoms:sym});
+  const sym=picked("sym"),tests=picked("test");
+  for(const [l,n,list,err,msg] of [["problem","sym",sym,"sym-err",T.err_symptom],["custom","test",tests,"test-err",T.err_custom]])
+    if(level()===l&&!list.length){$(err).textContent=msg;document.querySelector(`input[name=${n}]`).focus();return;}
+  send('start',{filament:$('fil').value,level:level(),symptoms:sym,tests});
 }
 function viewResume(m){
   return header()+`<div class="card"><p>${esc(m.text)}</p></div><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_new)}</button><div class="end"><button onclick="send('resume')">${esc(T.btn_resume)}</button></div></div><div id="confirm"></div>`;
@@ -1995,12 +2056,47 @@ if orca is not None:
             return {**DEFAULT_CONFIG, **(stored if isinstance(stored, dict) else {})}
 
         # -- infraestructura ------------------------------------------------
+        # Una sesión por instancia de Orca, bloqueada mientras la instancia siga abierta: dos Orca abiertos
+        # calibran cada uno lo suyo. La de una instancia ya cerrada se ofrece a la siguiente que abra.
+        def _sessions(self):
+            folder = Path(orca.host.plugin.storage()) / "sessions"
+            folder.mkdir(exist_ok=True)
+            return folder
+
         def _session_file(self):
-            return Path(orca.host.plugin.storage()) / "session.json"
+            own = self._sessions() / f"{INSTANCE}.json"
+            lock = own.with_suffix(".lock")
+            if lock not in _LOCKS:
+                _LOCKS[lock] = try_lock(lock) or try_lock(lock)   # si se lo borraron al crearlo, otra vez
+            return own
+
+        def _adopt(self, own):
+            """Sin sesión propia: toma una cuyo bloqueo nadie tiene (su instancia se cerró), o la de una
+            versión anterior, que no tenía bloqueo. De paso borra los bloqueos de instancias cerradas sin sesión."""
+            for lock in own.parent.glob("*.lock"):
+                held = None if lock.with_suffix(".json").exists() or lock in _LOCKS else try_lock(lock)
+                if held is not None:
+                    held.close()
+                    lock.unlink(missing_ok=True)
+            for f in [*own.parent.glob("*.json"), own.parent.parent / "session.json"]:
+                held = None if f == own else try_lock(f.with_suffix(".lock"))
+                if held is None:
+                    continue
+                try:
+                    f.rename(own)        # atómico: si otra instancia la tomó antes, falla y se sigue
+                    return
+                except OSError:
+                    continue
+                finally:
+                    held.close()
+                    f.with_suffix(".lock").unlink(missing_ok=True)
 
         def _load(self):
+            own = self._session_file()
+            if not own.exists():
+                self._adopt(own)
             try:
-                return Session.from_json(self._session_file().read_text())
+                return Session.from_json(own.read_text())
             except (OSError, ValueError, TypeError):
                 return None
 
@@ -2206,6 +2302,7 @@ if orca is not None:
                        for h in self._history()]
             self._post({"screen": "start", "catalog": cat, "vendor": vendor, "filament": current,
                         "symptoms": [[k, tr[f"sym_{k}"]] for k in SYMPTOMS], "history": history,
+                        "tests": [[k, tr["custom_flow" if k == "flow" else f"name_{k}"]] for k in CUSTOM],
                         "notice": notice, "error": False})
 
         # Qué sesión exige cada acción: None = ninguna, "any" = alguna,
@@ -2278,7 +2375,9 @@ if orca is not None:
 
         def _do_start(self, msg, s, tr):
             level = msg["level"]
-            steps = steps_for(msg.get("symptoms")) if level == "problem" else []   # valida antes de tocar Orca
+            # valida antes de tocar Orca
+            steps = {"problem": lambda: steps_for(msg.get("symptoms")),
+                     "custom": lambda: custom_steps(msg.get("tests"))}.get(level, list)()
             # begin_update con nombre selecciona ese filamento en el slot 1 (flujo normal de la UI).
             orca.host.preset.filament.begin_update(1, msg["filament"])
             name, base, bowden, kind = self._read_filament(tr)

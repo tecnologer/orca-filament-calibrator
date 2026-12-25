@@ -6,7 +6,9 @@ Un `orca` falso (catálogo, selección por begin_update, transacciones, storage,
 deja probar también la capa de Orca: on_message() recibe mensajes como los manda la página.
 """
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import types
@@ -162,7 +164,8 @@ def _install_fake_orca():
 
 _install_fake_orca()
 
-from filament_calibrator_any import (I18N, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
+import filament_calibrator_any as fc  # noqa: E402
+from filament_calibrator_any import (I18N, custom_steps, CUSTOM, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
@@ -676,6 +679,41 @@ def check_problem():
     assert s.done and s.steps == ["flow_yolo"]
 
 
+def check_custom():
+    assert list(CUSTOM) == ["temp", "mvs", "pa", "flow", "retraction"]            # las de Exhaustivo
+    assert custom_steps(list(CUSTOM)) == LEVELS["thorough"]                        # todas: igual que Exhaustivo
+    assert custom_steps(["retraction", "temp"]) == ["temp", "retraction"]          # en el orden de siempre
+    assert custom_steps(["flow"]) == ["flow_pass1", "flow_pass2"]                  # las dos pasadas juntas
+    for bad in ([], None, ["nope"], ["shrink"]):
+        try:
+            custom_steps(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    s = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1"},
+                steps=custom_steps(["flow"]))
+    s.record(-20)                                       # Δ grande sin PA elegida: no se añade
+    assert s.steps == ["flow_pass1", "flow_pass2"]
+    s = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1"},
+                steps=custom_steps(["pa", "flow"]))
+    s.record(0.04)
+    s.record(-20)                                       # con PA elegida: se vuelve a revisar
+    assert s.steps == ["pa", "flow_pass1", "pa", "flow_pass2"]
+
+
+def check_wizard_custom():
+    FAKE.reset()
+    start, = talk({"action": "reset"})
+    es = I18N["es"]
+    assert start["tests"] == [["temp", es["name_temp"]], ["mvs", es["name_mvs"]], ["pa", es["name_pa"]],
+                              ["flow", es["custom_flow"]], ["retraction", es["name_retraction"]]]
+    err, = talk({"action": "start", "filament": "Generic PETG @K1", "level": "custom", "tests": []})
+    assert err["error"] is True and FAKE.current == "Conjure PLA Silk @K1"      # nada cambió
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["mvs", "pa"]})
+    assert step["steps"] == [es["name_mvs"], es["name_pa"]]
+    assert "custom" in talk({"action": "diagnostic"})[0]["text"]
+
+
 def check_shrink():
     p = step_params("shrink", False, {})
     assert compute("shrink", 99, {"filament_shrink": "100"}, p) == {"filament_shrink": "99"}
@@ -904,7 +942,7 @@ def check_wizard_variants():
     FAKE.reset()
     FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
     talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
-    base = json.loads((Path(FAKE.storage) / "session.json").read_text())["base"]
+    base = json.loads(own_session().read_text())["base"]
     assert (base["nozzle_temperature"], base["filament_flow_ratio"]) == ("225", "0.95"), base
     talk({"action": "reading", "value": 215, "overrides": {}})
     assert FAKE.commits == [(1, {"nozzle_temperature": "220,215", "nozzle_temperature_initial_layer": "225,215"})]
@@ -924,6 +962,85 @@ def check_tab_icon():
     icon.write_text("<svg/>")                                              # icono de una versión anterior
     FilamentWizard().get_icon()
     assert icon.read_text() == TAB_ICON
+
+
+def own_session():
+    return Path(FAKE.storage, "sessions", f"{fc.INSTANCE}.json")
+
+
+HOLDER = "import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.lockf(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)"
+
+
+def other_instance(lock):
+    """Otra instancia de Orca abierta: otro proceso con el bloqueo de su sesión."""
+    proc = subprocess.Popen([sys.executable, "-c", HOLDER, str(lock)], stdout=subprocess.PIPE)
+    proc.stdout.readline()
+    return proc
+
+
+def check_try_lock():
+    folder = Path(tempfile.mkdtemp())
+    proc = other_instance(folder / "a.lock")
+    try:
+        assert fc.try_lock(folder / "a.lock") is None                        # lo tiene otro proceso
+    finally:
+        proc.kill()
+        proc.wait()
+    held = fc.try_lock(folder / "a.lock")
+    assert held is not None                                                  # se soltó al terminar
+    held.close()
+    real_stat = fc.os.stat
+    fc.os.stat = lambda p: (_ for _ in ()).throw(FileNotFoundError(p))      # lo borraron mientras se bloqueaba
+    try:
+        assert fc.try_lock(folder / "b.lock") is None
+    finally:
+        fc.os.stat = real_stat
+    FAKE.reset()                                                             # carpeta nueva: bloqueo nuevo
+    tries, real_lock = iter([None, "bloqueado"]), fc.try_lock
+    fc.try_lock = lambda path: next(tries)                                   # se lo borraron al crearlo
+    try:
+        talk({"action": "ready"})
+    finally:
+        fc.try_lock = real_lock
+    assert fc._LOCKS[own_session().with_suffix(".lock")] == "bloqueado"     # el segundo intento queda
+
+
+def check_instances():
+    """Cada instancia de Orca tiene su sesión: la de otra instancia abierta no se ofrece ni se pisa.
+    En Flatpak todas ven el mismo pid, así que la instancia se reconoce por su bloqueo, no por el pid."""
+    FAKE.reset()
+    sessions = Path(FAKE.storage, "sessions")
+    talk({"action": "start", "filament": "Generic PETG @K1", "level": "quick"})
+    other = sessions / "otra.json"
+    own_session().rename(other)                                              # otra instancia, a medias
+    proc = other_instance(sessions / "otra.lock")
+    try:
+        assert screens(talk({"action": "ready"})) == ["i18n", "start"]      # no ofrece la ajena
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+             {"action": "reset"})                                            # nueva desde cero, y la cancela
+        assert json.loads(other.read_text())["filament"] == "Generic PETG @K1"   # la otra sigue igual
+    finally:
+        proc.kill()
+        proc.wait()                                                          # la otra instancia se cerró
+    resume, = talk({"action": "ready"})[1:]
+    assert resume["screen"] == "resume" and "Generic PETG @K1" in resume["text"]
+    assert not other.exists() and own_session().exists()                     # ahora es de esta instancia
+    assert not (sessions / "otra.lock").exists()
+    for old in (sessions / "2.json", Path(FAKE.storage, "session.json")):   # versiones anteriores, sin bloqueo
+        own_session().rename(old)
+        assert talk({"action": "ready"})[1]["screen"] == "resume" and not old.exists()
+    (sessions / "cerrada.lock").write_text("")                              # instancia cerrada sin sesión
+    proc = other_instance(sessions / "abierta.lock")                         # instancia abierta sin sesión
+    try:
+        own_session().unlink()
+        talk({"action": "ready"})
+        assert not (sessions / "cerrada.lock").exists() and (sessions / "abierta.lock").exists()
+        assert own_session().with_suffix(".lock").exists()                   # el propio no se limpia
+    finally:
+        proc.kill()
+        proc.wait()
+    own_session().write_text("roto")                                         # una sesión ilegible no rompe
+    assert talk({"action": "ready"})[1]["screen"] == "start"
 
 
 def check_wizard_problem():
@@ -1031,7 +1148,7 @@ def check_wizard_retraction_speed():
         return cfg
 
     cfg = to_retraction()
-    base = json.loads((Path(FAKE.storage) / "session.json").read_text())["base"]
+    base = json.loads(own_session().read_text())["base"]
     assert (base["filament_retraction_length"], base["filament_retraction_speed"], base["retraction_speed"]) == ("nil", "nil", "35")
     pv, = talk({"action": "preview", "value": 3.6})
     assert [f[0] for f in pv["fields"]] == ["filament_retraction_length", "filament_retraction_speed"]
@@ -1147,6 +1264,10 @@ if __name__ == "__main__":
     check_describe()
     check_overrides()
     check_problem()
+    check_try_lock()
+    check_instances()
+    check_custom()
+    check_wizard_custom()
     check_shrink()
     check_restore()
     check_i18n()
