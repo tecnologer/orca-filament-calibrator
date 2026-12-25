@@ -83,12 +83,18 @@ Pick one or more symptoms and the wizard runs only the tests that fix them, in t
 | Under-extrusion only in fast sections | Max volumetric speed |
 | Layers splitting or brittle parts | Temperature |
 | Part bigger or smaller than the model | Part size: no test print; measure a part you already printed |
+| Holes too small or parts that do not fit | Part size, then Holes and contours (guide only, see below) |
+| Part sticks too hard to the PEI plate | Bed temperature: no test print; lowers the bed temperature for the plate you use |
 
-Only filament settings are covered. Holes, elephant's foot, cooling and similar problems belong to the process profile.
+**Bed temperature:** pick Smooth PEI or Textured PEI. The plate selected in Orca's plate bar comes pre-selected, or else the one you picked last time. The wizard suggests 5 °C less, at most 20 °C less and never below a per-material minimum (PLA 45, PETG 60, ABS/ASA 80 °C). The first-layer temperature drops by the same amount. If the filament has 0 for that plate (unsupported), the step says so. Before lowering it, let the plate cool before removing the part; with PETG or TPU on smooth PEI, use glue stick as a release layer instead.
+
+**Holes and contours** writes nothing. Its settings (`xy_hole_compensation`, `xy_contour_compensation`) live in the process profile, which the wizard does not edit. It explains how to build a 20 × 20 × 5 mm cube with a 10 mm hole in Orca (Add Primitive → Cube, Add Negative Part → Cylinder), takes your two measurements and shows the values to enter under Quality → Precision, already added to the ones you have.
+
+Other filament settings only. Elephant's foot, cooling and similar problems belong to the process profile.
 
 ### Profile settings written
 
-`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`, `filament_retraction_speed` (only if you edit it in the retraction step), and `filament_shrink` from *Part size*. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched. A retraction setting that was empty in the filament (using the printer's value) is shown as “printer value”, and *Restore original values* leaves it empty again.
+`nozzle_temperature`, `nozzle_temperature_initial_layer`, `filament_max_volumetric_speed`, `enable_pressure_advance`, `pressure_advance`, `filament_flow_ratio`, `filament_retraction_length`, `filament_retraction_speed` (only if you edit it in the retraction step), `filament_shrink` from *Part size*, and `hot_plate_temp` + `hot_plate_temp_initial_layer` (smooth PEI) or `textured_plate_temp` + `textured_plate_temp_initial_layer` (textured PEI) from *Bed temperature*. Plus any *Basic information* field you changed in the summary (`filament_type`, `filament_vendor`, `default_filament_colour`, `filament_diameter`, `filament_density`, `filament_shrink`, `filament_cost`, …). Fields you leave unchanged are not touched. A retraction setting that was empty in the filament (using the printer's value) is shown as “printer value”, and *Restore original values* leaves it empty again.
 
 ### How values are computed
 
@@ -101,6 +107,8 @@ Only filament settings are covered. Holes, elephant's foot, cooling and similar 
 | Flow ratio 2-pass | `current × (100 + modifier) / 100` |
 | Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower. The current retraction speed (the printer's, if the filament has none) is shown for editing; the tower does not test speed. |
 | Part size | `current shrinkage × measured / model size`, kept within Orca's 50–150% |
+| Bed temperature | The temperature you enter; the first layer drops by the same amount |
+| Holes and contours | `hole = current + (10 − measured hole) / 2`, `contour = current + (20 − measured width) / 2`. Halved because Orca moves each edge, so the diameter changes twice the value. Shown only, never written. |
 
 ## Requirements
 
@@ -176,7 +184,8 @@ The release workflow checks that the tag matches the plugin version, runs the te
 
 ## Limitations
 
-- In 2.5.x, applied values are not saved to disk until you press Save. The wizard re-applies everything at the end in case a test discarded them.
+- In 2.5.x, applied values are not saved to disk until you press Save. When a test creates a new project, Orca asks whether to keep unsaved changes; if they were discarded, the wizard notices at the next reading (and before saving), shows current vs. calibrated values and lets you choose. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
+- *Copy diagnostics* (on each step and on error screens) copies the plugin and Orca versions, the printer, the filament and the session, without print hosts or credentials, to paste into a bug report. Nothing is sent anywhere.
 - While Orca's calibration dialog is open, the panel next to Prepare can be read but not clicked: the dialog blocks the whole window.
 - The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.

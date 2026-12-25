@@ -2,6 +2,13 @@
 
 Each `## <version>` section becomes the notes of that release on GitHub and the changelog on the OrcaCloud plugin hub.
 
+## 0.2.4
+
+- **Part sticks too hard to the PEI plate:** a new *I have a problem* symptom. It lowers the bed temperature of the filament for the plate you use, smooth or textured PEI. The plate selected in Orca comes pre-selected (otherwise the one you picked last time). The first layer drops by the same amount, with a per-material minimum, and the step says when the filament does not support that plate. It also covers what to try first: letting the plate cool, glue stick with PETG or TPU on smooth PEI, and the Z offset.
+- **Holes too small or parts that do not fit:** a new symptom that runs *Part size* and then a guide step. You build a cube with a hole in Orca (no download), measure it, and the wizard shows the X-Y hole and contour compensation to enter in the process profile. It changes no profile.
+- **Discarded values:** if Orca discarded the applied values when a test created a new project, the wizard now notices at the next reading and before saving. It shows the current values next to the calibrated ones and lets you pick. The calibrated values stay in the session until you start from scratch, and the summary offers them again.
+- **Copy diagnostics:** copies versions, printer, filament and session to paste into a bug report. Print hosts, passwords, API keys and tokens are left out, and nothing is sent anywhere.
+
 ## 0.2.3
 
 - **Fix:** the brand and filament lists now follow the filaments you activate or hide in Orca. Before, they kept the list from when the tab first opened. The start screen reloads the list when you come back to it, and keeps your own pick if it is still there.
