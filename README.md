@@ -53,7 +53,7 @@ The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
 4. **Values are applied right away,** so the next test prints with them.
 5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it. Until it is saved, an orange box reminds you that the values are only applied.
 
-Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later.
+Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later. Each open Orca window keeps its own calibration. A second Orca starts fresh and leaves the first one's alone. A calibration left in an Orca that was closed is offered to the next Orca you open.
 
 **Next to Prepare.** Orca's calibration dialogs open in the *Prepare* tab and block the rest of the window, so you can't go back to the wizard's tab to compare values. **Open next to Prepare** (on the start screen and on every step) opens the wizard as a panel beside the 3D view in Prepare. Move it, resize it or float it; Orca remembers where you left it. The tab and the panel show the same thing, and you can answer from either. In Orca 2.5.x switch to Prepare yourself; with `orca.host.tools` the wizard switches for you.
 
@@ -68,8 +68,9 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 | Quick | Pressure advance, Flow ratio (YOLO) |
 | Standard | Temperature, Max volumetric speed, Pressure advance, Flow ratio (YOLO), Retraction |
 | Thorough | Like Standard, with 2-pass flow ratio (coarse + fine) |
+| Custom | The ones you tick, from Thorough's list. They all start ticked. The two flow ratio passes go together, since the second refines the first. They run in the usual order, whatever order you tick them in. |
 
-If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure advance test once.
+If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure advance test once. Custom does too, but only if you picked pressure advance.
 
 ### I have a problem
 
