@@ -125,6 +125,7 @@ NULLABLE = {"filament_retraction_length", "filament_retraction_speed"}
 OPTIONAL = {"filament_retraction_speed"}
 
 HISTORY_MAX = 30  # calibraciones guardadas en el historial
+HISTORY_FIELDS = ("guide", "kind", "bowden", "base", "undone", "drift")   # además de valores y lecturas: para exportar
 DEFAULT_CONFIG = {"show_tips": True}  # consejos abiertos por defecto; se cambia desde el wizard
 RETR_BASE = 0.4  # GCode.cpp: length = start + floor(max(0, z - 0.4)) * step
 MVS_MARGIN = 0.85  # 15 % de margen sobre el máximo medido (wiki: 10-20 %)
@@ -601,7 +602,7 @@ def _ratio_text(e):
 
 
 def _offset_text(e, tr, main, initial, key):
-    out = e["saved"][key]
+    out = e["computed"][key]
     return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) = {out} °C"
 
 
@@ -616,25 +617,25 @@ def _formula_bed(e, tr):
 
 
 def _formula_xy(e, tr):
-    x, out = e["extra"], e["saved"]
+    x, out = e["extra"], e["computed"]
     return (f"{_n(x.get('cur_contour', 0))} + ({XY_OUTER} − {_n(xy_outer(x))}) / 2 = {out['xy_contour_compensation']} mm · "
             f"{_n(x.get('cur_hole', 0))} + ({XY_HOLE} − {_n(e['reading'])}) / 2 = {out['xy_hole_compensation']} mm")
 
 
 def _formula_pass(e, tr):
-    return f"{_n(_flow(e['before']))} × (100 {_signed(e['reading'])}) / 100 = {e['saved']['filament_flow_ratio']}"
+    return f"{_n(_flow(e['before']))} × (100 {_signed(e['reading'])}) / 100 = {e['computed']['filament_flow_ratio']}"
 
 
 FORMULAS = {
-    "flow_yolo": lambda e, tr: f"{_n(_flow(e['before']))} + {_n(e['reading'])}{_ratio_text(e)} = {e['saved']['filament_flow_ratio']}",
+    "flow_yolo": lambda e, tr: f"{_n(_flow(e['before']))} + {_n(e['reading'])}{_ratio_text(e)} = {e['computed']['filament_flow_ratio']}",
     "flow_pass1": _formula_pass,
     "flow_pass2": _formula_pass,
     "mvs": lambda e, tr: (f"({_n(e['params']['start'])} + {_n(e['reading'])} × {_n(e['params']['step'])}){_ratio_text(e)}"
-                          f" × {_n(MVS_MARGIN)} = {e['saved']['filament_max_volumetric_speed']} mm³/s"),
+                          f" × {_n(MVS_MARGIN)} = {e['computed']['filament_max_volumetric_speed']} mm³/s"),
     "retraction": lambda e, tr: (f"{_n(e['params']['start'])} + floor({_n(e['reading'])} − {_n(RETR_BASE)}) × {_n(e['params']['step'])}"
-                                 f" = {e['saved']['filament_retraction_length']} mm"),
+                                 f" = {e['computed']['filament_retraction_length']} mm"),
     "shrink": lambda e, tr: (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {_n(e['reading'])} / 100"
-                             f" = {e['saved']['filament_shrink']} %"),
+                             f" = {e['computed']['filament_shrink']} %"),
     "temp": _formula_temp,
     "bed": _formula_bed,
     "xy": _formula_xy,
@@ -707,6 +708,7 @@ class Session:
     calibrated: dict = field(default_factory=dict)  # clave -> [valor, paso]: lo que dieron las pruebas
     guide: dict = field(default_factory=dict)       # pasos de guía: valores que no se escriben
     undone: list = field(default_factory=list)      # lecturas deshechas con Atrás (sin su "undo")
+    drift: list = field(default_factory=list)       # elecciones ante valores descartados: {step, choice, keys}
 
     def __post_init__(self):
         if not self.steps:
@@ -932,6 +934,36 @@ I18N = {
         "btn_diag": "Copiar diagnóstico",
         "diag_copied": "Diagnóstico copiado. Pégalo en tu reporte; no incluye hosts de impresión ni credenciales.",
         "diag_manual": "No se pudo copiar solo. Selecciona el texto y cópialo (Ctrl+C):",
+        "btn_ai": "Exportar para pedir ayuda a una IA",
+        "ai_edit": "Revisa o cambia el texto antes de copiarlo. No incluye hosts de impresión, cuentas ni rutas.",
+        "ai_notes": "¿Qué ves en tus impresiones?",
+        "btn_copy": "Copiar",
+        "ai_copied": "Copiado. Pégalo en la IA que uses (Claude, ChatGPT…).",
+        "ai_intro": "Estoy calibrando un filamento en OrcaSlicer con el plugin Filament Calibrator. Abajo están mi equipo, cada prueba con el rango que imprimí, lo que leí, la fórmula y el resultado. Los resultados no me convencen: ¿qué puede estar mal y qué probarías?",
+        "ai_equipment": "Equipo",
+        "ai_printer": "Impresora",
+        "ai_nozzle": "Boquilla",
+        "ai_extruder": "Extrusor",
+        "ai_bowden": "Bowden",
+        "ai_direct": "Directo",
+        "ai_filament": "Filamento",
+        "ai_setting": "Ajuste",
+        "ai_start": "Al empezar",
+        "ai_now": "Ahora",
+        "ai_tests": "Pruebas, en orden",
+        "ai_test": "Prueba de Orca",
+        "ai_reading": "Lo que leí",
+        "ai_formula": "Fórmula",
+        "ai_result": "Resultado",
+        "ai_saved": "Guardado (editado a mano)",
+        "ai_guide": "Solo se mostró para el perfil de proceso; no se guardó.",
+        "ai_outer": "exterior",
+        "ai_verify": "PA de verificación tras cambiar el flujo",
+        "ai_undone": "Pasos deshechos con Atrás y repetidos",
+        "ai_notices": "Valores descartados por Orca",
+        "ai_drift_session": "volví a aplicar los calibrados",
+        "ai_drift_current": "seguí con los valores de Orca",
+        "ai_at_finish": "Al guardar",
         "btn_start": "Empezar",
         "btn_next": "Siguiente",
         "btn_back": "Atrás",
@@ -1156,6 +1188,36 @@ I18N = {
         "btn_diag": "Copy diagnostics",
         "diag_copied": "Diagnostics copied. Paste them into your report; they include no print hosts or credentials.",
         "diag_manual": "Could not copy automatically. Select the text and copy it (Ctrl+C):",
+        "btn_ai": "Export to ask an AI for help",
+        "ai_edit": "Review or change the text before copying it. It includes no print hosts, accounts or paths.",
+        "ai_notes": "What do you see in your prints?",
+        "btn_copy": "Copy",
+        "ai_copied": "Copied. Paste it into the AI you use (Claude, ChatGPT…).",
+        "ai_intro": "I'm calibrating a filament in OrcaSlicer with the Filament Calibrator plugin. Below are my setup and each test with the range I printed, what I read, the formula and the result. I'm not happy with the results: what could be wrong and what would you try?",
+        "ai_equipment": "Setup",
+        "ai_printer": "Printer",
+        "ai_nozzle": "Nozzle",
+        "ai_extruder": "Extruder",
+        "ai_bowden": "Bowden",
+        "ai_direct": "Direct drive",
+        "ai_filament": "Filament",
+        "ai_setting": "Setting",
+        "ai_start": "At start",
+        "ai_now": "Now",
+        "ai_tests": "Tests, in order",
+        "ai_test": "Orca test",
+        "ai_reading": "What I read",
+        "ai_formula": "Formula",
+        "ai_result": "Result",
+        "ai_saved": "Saved (edited by hand)",
+        "ai_guide": "Only shown for the process profile; not saved.",
+        "ai_outer": "outer",
+        "ai_verify": "PA check after the flow change",
+        "ai_undone": "Steps undone with Back and repeated",
+        "ai_notices": "Values Orca discarded",
+        "ai_drift_session": "I re-applied the calibrated values",
+        "ai_drift_current": "I kept Orca's values",
+        "ai_at_finish": "When saving",
         "btn_start": "Start",
         "btn_next": "Next",
         "btn_back": "Back",
@@ -1380,6 +1442,36 @@ I18N = {
         "btn_diag": "Copiar diagnóstico",
         "diag_copied": "Diagnóstico copiado. Cole no seu relato; não inclui hosts de impressão nem credenciais.",
         "diag_manual": "Não foi possível copiar sozinho. Selecione o texto e copie (Ctrl+C):",
+        "btn_ai": "Exportar para pedir ajuda a uma IA",
+        "ai_edit": "Revise ou altere o texto antes de copiar. Não inclui hosts de impressão, contas nem caminhos.",
+        "ai_notes": "O que você vê nas suas impressões?",
+        "btn_copy": "Copiar",
+        "ai_copied": "Copiado. Cole na IA que você usa (Claude, ChatGPT…).",
+        "ai_intro": "Estou calibrando um filamento no OrcaSlicer com o plugin Filament Calibrator. Abaixo estão meu equipamento e cada teste com a faixa que imprimi, o que li, a fórmula e o resultado. Os resultados não me convencem: o que pode estar errado e o que você testaria?",
+        "ai_equipment": "Equipamento",
+        "ai_printer": "Impressora",
+        "ai_nozzle": "Bico",
+        "ai_extruder": "Extrusora",
+        "ai_bowden": "Bowden",
+        "ai_direct": "Direta",
+        "ai_filament": "Filamento",
+        "ai_setting": "Ajuste",
+        "ai_start": "No início",
+        "ai_now": "Agora",
+        "ai_tests": "Testes, em ordem",
+        "ai_test": "Teste do Orca",
+        "ai_reading": "O que li",
+        "ai_formula": "Fórmula",
+        "ai_result": "Resultado",
+        "ai_saved": "Salvo (editado à mão)",
+        "ai_guide": "Só foi mostrado para o perfil de processo; não foi salvo.",
+        "ai_outer": "externo",
+        "ai_verify": "PA de verificação após mudar o fluxo",
+        "ai_undone": "Passos desfeitos com Voltar e repetidos",
+        "ai_notices": "Valores descartados pelo Orca",
+        "ai_drift_session": "reapliquei os calibrados",
+        "ai_drift_current": "continuei com os valores do Orca",
+        "ai_at_finish": "Ao salvar",
         "btn_start": "Começar",
         "btn_next": "Próximo",
         "btn_back": "Voltar",
@@ -1548,6 +1640,106 @@ def diagnostic(info, printer, filament, session):
     return "\n".join(lines)
 
 
+AI_PRINTER_KEYS = ("printer_model", "nozzle_diameter", "printer_extruder_variant")
+
+
+def _ai_dialog(e, data, tr):
+    """La prueba de Orca con el rango que se imprimió; '' sin diálogo (medidas) o sin parámetros (0.2.4)."""
+    try:
+        d = dialog_texts(e["step"], e["params"], data.get("bowden"), data.get("kind", "PLA"), tr)
+    except (KeyError, ValueError):
+        return ""
+    groups = [f"{g['label']}: {g['radio']}" if "radio" in g else
+              " · ".join(" ".join(filter(None, map(str, r[:3]))) for r in g["rows"]) for g in d["groups"]]
+    return f"{d['menu']} ({'; '.join(groups)})"
+
+
+def _ai_reading(e, tr):
+    r, x = e["reading"], e.get("extra") or {}
+    text = " ".join(filter(None, (("+" if e["step"].startswith("flow") and r > 0 else "") + fmt(r),
+                                  REPORT_UNITS.get(e["step"]))))
+    if "plate" in x:
+        text += f" ({tr['plate_' + x['plate']]})"
+    if "outer_x" in x:
+        text += f" · {tr['ai_outer']}: X {fmt(x['outer_x'])} mm, Y {fmt(x['outer_y'])} mm"
+    return text
+
+
+def _ai_limit(e, tr):
+    try:
+        key = reading_limit(e["step"], e["reading"], {**e["params"], **e["extra"]}, e["before"])
+    except KeyError:    # lectura de 0.2.4
+        return ""
+    return tr[key] if key else ""
+
+
+def _ai_entry(e, data, tr, title):
+    computed, edits = e.get("computed"), e.get("overrides")
+    lines = [f"### {title}"]
+    dialog = _ai_dialog(e, data, tr)
+    if dialog:
+        lines.append(f"- {tr['ai_test']}: {dialog}")
+    lines += [f"- {tr['ai_reading']}: {_ai_reading(e, tr)}",
+              f"- {tr['ai_formula']}: {formula_text(e, tr) or '-'}",
+              f"- {tr['ai_result']}: {describe(computed, tr) if computed else '-'}"]
+    if edits:
+        lines.append(f"- {tr['ai_saved']}: {describe(e['saved'], tr)}")
+    if e["step"] in GUIDE_STEPS:
+        lines.append(f"- {tr['ai_guide']}")
+    limit = _ai_limit(e, tr)
+    if limit:
+        lines.append(f"- ⚠ {limit}")
+    return lines + [""]
+
+
+def _ai_tests(readings, data, tr):
+    lines, seen = [], set()
+    for n, e in enumerate(readings, 1):
+        flag = f" ({tr['ai_verify']})" if e["step"] == "pa" and "pa" in seen else ""
+        seen.add(e["step"])
+        lines += _ai_entry(e, data, tr, f"{n}. {tr['name_' + e['step']]}{flag}")
+    return lines
+
+
+def _ai_filament(data, tr):
+    base = data.get("base") or {}
+    now = {**base, **(data.get("values") or {})}
+    def cell(d, k):
+        return "-" if d.get(k) in (None, "") else show_value(k, d[k], tr)
+    return [f"| {tr['ai_setting']} | {tr['ai_start']} | {tr['ai_now']} |", "|---|---|---|",
+            *(f"| {tr.get('k_' + k, k)} | {cell(base, k)} | {cell(now, k)} |" for k in KEYS if k in now)]
+
+
+def _ai_equipment(info, printer, data, tr):
+    name, cfg = printer
+    model, nozzle, variant = (clean(cfg.get(k)) or "-" for k in AI_PRINTER_KEYS)
+    bowden = data.get("bowden")
+    extruder = "-" if bowden is None else tr["ai_bowden" if bowden else "ai_direct"]
+    return [f"## {tr['ai_equipment']}", f"- {tr['ai_printer']}: {name or '-'} ({model})",
+            f"- {tr['ai_nozzle']}: {nozzle} mm", f"- {tr['ai_extruder']}: {extruder} · {variant}",
+            f"- OrcaSlicer {info.get('version') or '-'} · Filament Calibrator {_plugin_version()}", ""]
+
+
+def _ai_drift(drift, tr):
+    return [f"## {tr['ai_notices']}", *(
+        f"- {tr['name_' + d['step']] if d['step'] else tr['ai_at_finish']}: {tr['ai_drift_' + d['choice']]}"
+        f" ({', '.join(tr.get('k_' + k, k) for k in d['keys'])})" for d in drift), ""]
+
+
+def ai_report(info, printer, data, tr):
+    """Markdown para pedir consejo de impresión a una IA. `printer`: (nombre, {clave de AI_PRINTER_KEYS: valor});
+    `data`: una sesión (asdict) o una entrada del historial. Solo lleva claves de calibración: nada de hosts ni cuentas."""
+    lines = [tr["ai_intro"], "", *_ai_equipment(info, printer, data, tr),
+             f"## {tr['ai_filament']}: {data.get('filament') or '-'} ({data.get('kind') or '-'})",
+             *_ai_filament(data, tr), ""]
+    for key, title in (("readings", "ai_tests"), ("undone", "ai_undone")):
+        if data.get(key):
+            lines += [f"## {tr[title]}", "", *_ai_tests(data[key], data, tr)]
+    if data.get("drift"):
+        lines += _ai_drift(data["drift"], tr)
+    return "\n".join(lines)
+
+
 def same_value(a, b):
     """Mismo valor de config: números por valor ("215" = "215.0"), lo demás como texto (nil = nil)."""
     if a is None or b is None:
@@ -1577,6 +1769,7 @@ def unrestorable(s):
 
 
 READING_UNITS = {"temp": "°C", "mvs": "mm", "retraction": "mm", "bed": "°C"}
+REPORT_UNITS = {**READING_UNITS, "flow_pass1": "%", "flow_pass2": "%", "shrink": "%", "xy": "mm"}
 
 
 def step_view(s, tr, ctx=None):
@@ -1613,7 +1806,12 @@ def step_view(s, tr, ctx=None):
 
 def _dialog_view(s, p, tr, ctx):
     """El diálogo de Orca que el usuario tiene que llenar."""
-    spec = dialog_spec(s.step, p, s.bowden, s.kind)
+    return dialog_texts(s.step, p, s.bowden, s.kind, tr)
+
+
+def dialog_texts(step, p, bowden, kind, tr):
+    """dialog_spec ya traducido: lo que se muestra en el paso y lo que va en la exportación."""
+    spec = dialog_spec(step, p, bowden, kind)
     groups = []
     for g in spec["groups"]:
         if "radio" in g:
@@ -2011,8 +2209,8 @@ function viewStart(m){
   h+=`</fieldset><div class="actions"><div class="end"><button onclick="startRun()">${esc(T.btn_start)}</button></div></div>`;
   if(m.history.length){
     h+=`<details class="tip history"><summary>${ICON_INFO}<span>${esc(T.history)} (${m.history.length})</span>${CHEVRON}</summary><ul class="hist">`;
-    h+=m.history.map((r,i)=>`<li><div><b>${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><button class="secondary" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button></li>`).join("");
-    h+=`</ul></details>`;
+    h+=m.history.map((r,i)=>`<li><div><b>${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><button class="secondary" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button>${aiBtn(`,history:${i}`)}</li>`).join("");
+    h+=`</ul><div class="diag" id="ai"></div></details>`;
   }
   return h;
 }
@@ -2084,7 +2282,7 @@ function viewStep(m){
   h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help" id="preview-f"></p><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
   h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
-  return h+diagBtn();
+  return h+aiTools()+diagBtn();
 }
 // Paso de cama: la placa elegida fija el rango, la sugerencia y si se puede seguir.
 const plateOf=()=>{const c=document.querySelector('input[name=plate]:checked');return c?last.plates.find(p=>p.id===c.value):null;};
@@ -2200,7 +2398,7 @@ function viewSummary(m){
     if(kind==="color")COLOR0=v;
   }
   h+=`</fieldset><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button><div class="end"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><button onclick="finish()">${esc(T.btn_finish)}</button></div></div><div id="confirm"></div>`;
-  return h;
+  return h+aiTools();
 }
 // Como el editor de filamento de Orca: "Pick…" si no hay color.
 let COLOR="",COLOR0="";
@@ -2238,6 +2436,20 @@ function viewDone(m){
 }
 // Diagnóstico para reportar un bug: no pasa por send() (no bloquea la pantalla) y no se envía a ningún lado.
 const diagBtn=()=>`<div class="diag"><button class="secondary" onclick="orca.postMessage({action:'diagnostic'})">${esc(T.btn_diag)}</button><div id="diag"></div></div>`;
+// Exportar para pedir consejo a una IA: como el diagnóstico, no bloquea la pantalla y solo se copia.
+const aiBtn=(a="")=>`<button class="secondary" onclick="orca.postMessage({action:'ai_report'${a}})">${esc(T.btn_ai)}</button>`;
+const aiTools=()=>`<div class="diag">${aiBtn()}<div id="ai"></div></div>`;
+function showAi(t){
+  const box=$("ai");if(!box)return;
+  box.innerHTML=`<label for="ai-t" class="help">${esc(T.ai_edit)}</label><textarea id="ai-t" rows="12">${esc(t)}</textarea><label for="ai-n" class="help">${esc(T.ai_notes)}</label><textarea id="ai-n" rows="3"></textarea><button class="secondary" onclick="copyAi()">${esc(T.btn_copy)}</button><p class="help" id="ai-s" role="status"></p>`;
+  $("ai-t").focus();
+}
+function copyAi(){
+  const n=$("ai-n").value.trim(),t=$("ai-t").value+(n?`\n## ${T.ai_notes}\n\n${n}\n`:""),st=$("ai-s");
+  const ok=()=>{st.textContent=T.ai_copied;};
+  const manual=()=>{st.textContent=T.diag_manual;$("ai-n").value="";const a=$("ai-t");a.value=t;a.focus();a.select();};   // las notas pasan al texto
+  try{navigator.clipboard.writeText(t).then(ok,manual);}catch(e){manual();}
+}
 function showDiag(t){
   const box=$("diag");if(!box)return;
   const ok=()=>{box.innerHTML=`<p class="help" role="status">${esc(T.diag_copied)}</p>`;};
@@ -2248,6 +2460,7 @@ const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary
 function render(m){
   if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;DOCKED=m.docked===true;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
   if(m.screen==="diagnostic"){showDiag(m.text);return;}
+  if(m.screen==="ai_report"){showAi(m.text);return;}
   if(m.screen==="catalog"){if(last&&last.screen==="start")refreshCatalog(m);return;}
   if(m.screen==="preview"){
     const p=$("preview");if(!p||(m.seq!==undefined&&m.seq!==pvSeq))return;   // respuesta vieja
@@ -2462,7 +2675,7 @@ if orca is not None:
             # Lo que se escribió de verdad (con lo editado en el resumen) y las lecturas que lo explican.
             entry = {"date": date.today().isoformat(), "filament": s.filament, "name": name, "printer": printer,
                      "values": applied, "readings": [{k: v for k, v in r.items() if k != "undo"} for r in s.readings],
-                     "guide": s.guide}
+                     **{k: getattr(s, k) for k in HISTORY_FIELDS}}
             # ponytail: tope fijo; si alguien necesita más, paginar.
             self._history_file().write_text(json.dumps([entry, *self._history()][:HISTORY_MAX]))
 
@@ -2606,7 +2819,8 @@ if orca is not None:
         NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
                  "resume": "any", "back": "any", "restore": "any",
                  "preview": "active", "launch": "active", "reading": "active", "finish": "done", "use_calibrated": "done",
-                 "dock": None, "panel_closed": None, "catalog": None, "diagnostic": None}
+                 "dock": None, "panel_closed": None, "catalog": None, "diagnostic": None,
+                 "ai_report": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
         def _handle(self, msg, tr):
@@ -2632,6 +2846,20 @@ if orca is not None:
             # Orca 2.5.4 no avisa cuando cambian los filamentos activos: la página pide la lista al volver a verse.
             cat, vendor, current = self._catalog()
             self._post_to(msg.get("view", "tab"), {"screen": "catalog", "catalog": cat, "vendor": vendor, "filament": current})
+
+        def _do_ai_report(self, msg, s, tr):
+            if "history" in msg:
+                data = self._history()[int(msg["history"])]
+            elif s is not None:
+                data = asdict(s)
+            else:
+                self._show_start(tr)
+                return
+            # ponytail: el equipo es la impresora activa, también para el historial; guardarlo si se usa con otra.
+            printer = orca.host.preset_bundle().current_printer_preset()
+            cfg = {k: printer.config_value(k) for k in AI_PRINTER_KEYS}
+            text = ai_report(self._info or {}, (printer.name, cfg), data, tr)
+            self._post_to(msg.get("view", "tab"), {"screen": "ai_report", "text": text})
 
         def _do_diagnostic(self, msg, s, tr):
             def config(preset):
@@ -2739,6 +2967,8 @@ if orca is not None:
                 pending = {k: v for k, v in msg.items() if k != "view"}
                 self._post({"screen": "drift", "rows": self._drift_rows(s, rows, tr), "pending": pending})
                 return True
+            s.drift.append({"step": s.step, "choice": choice, "keys": [k for k, _, _ in rows]})   # para la exportación
+            self._save(s)
             return False
 
         def _keep_current(self, s, msg, rows):
@@ -2750,7 +2980,6 @@ if orca is not None:
                     target.pop(k, None)
                 else:
                     target[k] = cur
-            self._save(s)
 
         def _do_use_calibrated(self, msg, s, tr):
             values = unused_calibrated(s)

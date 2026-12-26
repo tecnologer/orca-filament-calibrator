@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+from dataclasses import asdict
 from datetime import date
 
 
@@ -1430,6 +1431,84 @@ def check_wizard_history():
     assert entry["guide"] == {}
 
 
+AI_PRINTER = ("K1", {"printer_model": "Creality K1", "nozzle_diameter": "0.4,0.4",
+                     "printer_extruder_variant": '"Direct Drive Standard"'})
+
+
+def check_ai_report():
+    """El texto para pedir consejo a una IA: lo que se leyó, la fórmula y el resultado de cada prueba (0.2.5, fase 5)."""
+    es = I18N["es"]
+    s = Session(filament="PLA X", slot=1, level="custom", bowden=True, kind="PLA",
+                base={"filament_flow_ratio": "0.98", "filament_shrink": "140", "nozzle_temperature": "215",
+                      "nozzle_temperature_initial_layer": "225", "hot_plate_temp": "60"},
+                steps=["temp", "flow_pass1", "shrink", "xy", "bed"])
+    s.record(210)
+    s.record(5)
+    s.back()                                                     # se repitió la pasada 1
+    s.record(5, {"filament_flow_ratio": "1.02"})                 # editada en la vista previa
+    s.record(110)                                                # 154 %: contracción saturada a 150
+    s.record(9.6, None, {"outer_x": 20.3, "outer_y": 20.3})
+    s.record(55, None, {"plate": "smooth"})
+    s.drift.append({"step": "shrink", "choice": "current", "keys": ["nozzle_temperature"]})
+    text = fc.ai_report({"version": "2.5.4"}, AI_PRINTER, asdict(s), es)
+    version = re.search(r'^# version = "([^"]+)"', Path("filament_calibrator_any.py").read_text(), re.M)[1]
+    for part in (es["ai_intro"], "Creality K1", "0.4 mm", es["ai_bowden"], "Direct Drive Standard", "2.5.4",
+                 f"Filament Calibrator {version}", "PLA X (PLA)",
+                 f"| {es['k_filament_flow_ratio']} | 0.98 | 1.02 |",              # al empezar y ahora
+                 f"1. {es['name_temp']}", es["menu_temp"], f"{es['ai_reading']}: 210 °C", "220 °C",     # prueba, lectura, fórmula
+                 "0.98 × (100 + 5) / 100 = 1.029", f"{es['ai_saved']}: {es['k_filament_flow_ratio']} 1.02",
+                 "+5 %", es["limit_shrink"], "110 %", es["ai_guide"], f"55 °C ({es['plate_smooth']})", "X 20.3 mm, Y 20.3 mm",
+                 f"## {es['ai_undone']}", es["ai_drift_current"]):
+        assert part in text, part
+    assert text.count("0.98 × (100 + 5) / 100 = 1.029") == 2    # la repetida y la deshecha: la fórmula da lo calculado
+    assert f"{es['ai_saved']}:" not in text.split(f"## {es['ai_undone']}")[1]   # la deshecha no tenía ediciones
+    for secret in ("s3cr3t", "printhost", "print_host", "is_signed_in"):
+        assert secret not in fc.ai_report({"is_signed_in": True}, ("K1", {"printhost_apikey": "s3cr3t"}), asdict(s), es)
+
+    v = Session(filament="PLA", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1"},
+                steps=["pa", "flow_pass1", "pa"])
+    v.record(0.04)
+    v.record(-10)
+    v.record(0.03)
+    text = fc.ai_report({}, AI_PRINTER, asdict(v), es)
+    assert es["ai_direct"] in text and text.count(es["ai_verify"]) == 1 and f"3. {es['name_pa']} ({es['ai_verify']})" in text
+
+    old = fc.ai_report({}, ("", {}), {"filament": "PLA", "values": {"pressure_advance": "0.04"},
+                                      "readings": [{"step": "pa", "reading": 0.04}]}, es)   # historial de 0.2.4
+    assert f"| {es['k_pressure_advance']} | - | 0.04 |" in old and f"{es['ai_formula']}: -" in old
+    assert f"## {es['ai_undone']}" not in old
+    empty = fc.ai_report({}, ("", {}), {}, es)                                             # sin nada
+    assert empty.startswith(es["ai_intro"]) and f"{es['ai_printer']}: - (-)" in empty and "OrcaSlicer -" in empty
+    assert [fc._ai_reading({"step": st, "reading": r}, es) for st, r in
+            (("flow_yolo", 0.03), ("flow_pass2", 0), ("flow_pass1", -10), ("pa", 0.04))] == ["+0.03", "0 %", "-10 %", "0.04"]
+
+
+def check_wizard_ai_report():
+    es = I18N["es"]
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})
+    FAKE.commits = []
+    report, = talk({"action": "ai_report"})                      # a medias, en un paso
+    assert report["screen"] == "ai_report" and "Creality K1" in report["text"] and "0.04" in report["text"]
+    assert "OrcaSlicer 2.5.4" in report["text"]
+    assert "192.168.1.9" not in report["text"] and FAKE.commits == []
+
+    del FAKE.preset("Conjure PLA Silk @K1").cfg["pressure_advance"]          # Orca descartó la PA
+    d, = talk({"action": "reading", "value": 0, "overrides": {}})
+    summary, = talk({**d["pending"], "drift": "current"})
+    report, = talk({"action": "ai_report"})                      # en el resumen
+    assert es["ai_drift_current"] in report["text"] and es["k_pressure_advance"] in report["text"]
+    form = {r[0]: r[3] for r in summary["basic"]}
+    talk({"action": "finish", "name": "PLA", "basic": form})
+    FAKE.commits = []
+    report, = talk({"action": "ai_report", "history": 0})        # desde el historial, sin sesión
+    assert es["ai_drift_current"] in report["text"] and f"1. {es['name_pa']}" in report["text"]
+    assert es["ai_direct"] in report["text"]                     # el historial guarda el extruder
+    assert screens(talk({"action": "ai_report"})) == ["start"]  # sin sesión ni historial elegido
+    assert FAKE.commits == []                                    # exportar no escribe nada
+
+
 def check_wizard_restore_missing():
     """Restaurar avisa de lo que no tiene valor original, en vez de callarlo."""
     FAKE.reset()
@@ -1622,6 +1701,8 @@ if __name__ == "__main__":
     check_wizard_problem()
     check_wizard_restore()
     check_wizard_history()
+    check_ai_report()
+    check_wizard_ai_report()
     check_wizard_restore_missing()
     check_wizard_dock()
     check_example_limit()
