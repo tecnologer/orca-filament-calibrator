@@ -24,6 +24,7 @@ Fixes from a review of the formulas and of how each result is applied.
 - Holes and contours: the outer width is measured in X and in Y. The average is used, with a warning when they differ by more than 0.1 mm.
 - History: saves what was actually written, including values edited in the summary, with the readings that explain it. The summary also shows whether pressure advance was turned on.
 - Restore: says which settings could not be restored because they had no original value.
+- Export to ask an AI for help: on each step, in the summary and for each past calibration. It copies a ready-made request with your setup, each test with the range you printed, what you read, the formula and the result, the steps you repeated and the discarded values you picked. You can edit it and add what you see in your prints. Print hosts, accounts and paths are left out, and nothing is sent anywhere.
 - Removed the retraction tower reader for G-code, which nothing used: Orca 2.5.4 does not let plugins read the sliced G-code.
 
 ## 0.2.4
