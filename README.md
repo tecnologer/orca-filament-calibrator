@@ -50,7 +50,7 @@ The plugin adds a **Filament Calibrator** tab to Orca's main window. In it:
    - what the test corrects and how to pick the best value (collapsible tips). For the height-measured tests (max flow, retraction) the tip includes a worked example with that step's real values;
    - a copy of Orca's calibration dialog with the exact values to enter, tuned to the filament type. For example, PLA Silk gets a lower max-flow range and TPU a wider PA range.
 3. **Enter the result:** pick the block or pattern you liked, or type a height measured with calipers. The wizard shows the values it will save, and you can edit them, for example to use a different first-layer temperature. If the reading lands at the end of the range (the whole retraction tower strings, or max flow never failed), an orange note says what to do instead; you can still save.
-4. **Values are applied right away,** so the next test prints with them.
+4. **Values are applied right away,** so the next test prints with them. In 2.5.x plugins can't save, so before the next test the wizard shows, step by step, how to save the filament in Orca, and checks that you did. Then, when the test asks about modified presets, you press **Discard**: only the previous test's settings are dropped. The wizard also undoes what each Orca test writes into the filament (the temperature, max flow and pressure advance tests change temperatures, max volumetric speed, layer-time slowdown, wipe and retraction on layer change), so none of it is saved with your results.
 5. **Finish:** review the profile's *Basic information*, the same fields as Orca's filament editor (type, vendor, color, diameter, density, shrinkage, price, temperatures). Type a new vendor if the brand doesn't exist yet. Name the profile and save it. Until it is saved, an orange box reminds you that the values are only applied.
 
 Your progress is saved after every step: switch tabs, or close Orca mid-calibration, and resume later. Each open Orca window keeps its own calibration. A second Orca starts fresh and leaves the first one's alone. A calibration left in an Orca that was closed is offered to the next Orca you open.
@@ -61,6 +61,10 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 
 **Past calibrations** are listed on the start screen with their date, printer and values. **Apply again** selects that filament and writes those values back, for example after a profile was overwritten.
 
+**Copy to ask an AI for help** (on each step, in the summary and for each past calibration) copies a Markdown text to paste into an AI such as Claude or ChatGPT when the results do not convince you: a ready-made request, your setup, the filament values at start and after the tests, and for each test the Orca test and range, your reading, the formula with your numbers and the result. It also lists the steps you undid with Back and what you picked when Orca discarded values, and ends with the filament values Orca has right now, so a discarded or outside change shows up. It goes straight to the clipboard. If Orca cannot copy it, the text appears so you can edit it, add what you see in your prints and copy it by hand. A calibration saved by an older version has only its final values, and the text says so. Only calibration settings go in: no print hosts (an IP address in the printer preset name is removed), accounts or paths. Nothing is sent anywhere.
+
+**Copy diagnostics** (on each step and on error screens) copies the plugin and Orca versions, the printer, the filament and the session, without print hosts or credentials, to paste into a bug report. Nothing is sent anywhere.
+
 ### Levels
 
 | Level | Tests |
@@ -68,7 +72,7 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 | Quick | Pressure advance, Flow ratio (YOLO) |
 | Standard | Temperature, Max volumetric speed, Pressure advance, Flow ratio (YOLO), Retraction |
 | Thorough | Like Standard, with 2-pass flow ratio (coarse + fine) |
-| Custom | The ones you tick, from Thorough's list. They all start ticked. The two flow ratio passes go together, since the second refines the first. They run in the usual order, whatever order you tick them in. |
+| Custom | The ones you tick, from Thorough's list. They all start ticked. Flow ratio has a choice inside: the one-test YOLO or the two passes (the default), never both. The two passes go together, since the second refines the first. They run in the usual order, whatever order you tick them in. |
 
 When the flow ratio tests are done, if the final flow ratio is 0.03 or more away from the one pressure advance was measured with, Standard and Thorough repeat the pressure advance test once. Custom does too, but only if you picked pressure advance. Quick never repeats it, to stay quick.
 
@@ -107,11 +111,26 @@ Other filament settings only. Elephant's foot, cooling and similar problems belo
 | Max volumetric speed | `(start + height × step) × 0.85` (15% safety margin). The height goes up to `(end − start + 1) / step`, where Orca cuts the tower. |
 | Pressure advance | The value printed next to the chosen pattern |
 | Flow ratio YOLO | `current + modifier` |
-| Flow ratio 2-pass | `current × (100 + modifier) / 100` |
+| Flow ratio 2-pass | `current × (100 + modifier) / 100`. You tick every block that ties: pass 1 uses the highest, pass 2 the average. See below. |
 | Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower. The current retraction speed (the printer's, if the filament has none) is shown for editing; the tower does not test speed. |
 | Part size | `current shrinkage × measured / model size`, kept within Orca's 50–150% |
 | Bed temperature | The temperature you enter; the first layer keeps its difference (`chosen + (current first layer − current plate)`), not below the material minimum |
 | Holes and contours | `hole = current + (10 − measured hole) / 2`, `contour = current + (20 − measured width) / 2`. Halved because Orca moves each edge, so the diameter changes twice the value. Shown only, never written. |
+
+Results are rounded as decimals, half up (4.25 → 4.3), not with binary floating point. *Will save* shows the formula with your numbers. Every value is checked against Orca's limits before it is written (for example flow ratio above 0 and up to 2, pressure advance 0–2), whether it was computed or edited by hand.
+
+In the two flow passes it is common not to see a difference between neighbouring blocks, so you tick all that tie. In pass 1 the highest one is used: pass 2 tests 0 to −9 % from it, so it covers both. In pass 2 the average of the ticked ones is used (−2, −3 and −4 give −3 %). Blocks with a gap between them are refused, so you check them again. If pass 1 had a single winner and pass 2 gives −5 % or less, pass 2 lands near the pass 1 block you turned down, so the wizard asks whether they looked almost the same: *yes* uses the midpoint between the two passes, *this one is clearly better* uses pass 2 as read, and *not sure* uses the midpoint and suggests running YOLO later. The export lists the ticked blocks and the answer. Next to the blocks of every flow test there is a short guide to read them: light from the side, a fingernail over the surface, gaps mean too little material and ridges too much. If the filament's name says it is transparent (transparent, translucent, clear, crystal), a warning says it is harder to read and that ties are normal.
+
+Orca builds the YOLO and max volumetric speed tests with the flow ratio of the first nozzle variant. On printers whose filament has more than one variant, the wizard corrects for that: YOLO becomes `current + modifier × current / first-variant flow`, and max volumetric speed is multiplied by `current / first-variant flow`. With a single variant both are the formulas above.
+
+Warnings under *Will save*:
+
+- **Max volumetric speed:** the test failed from the base, or it never failed, so the maximum is only a lower bound.
+- **Retraction:**
+  - the measurement is within 0.05 mm of a section change;
+  - the strings reached the top of the tower.
+- **Part size:** shrinkage was capped at 50 or 150%.
+- **Holes and contours:** X and Y differ.
 
 ## Requirements
 
@@ -120,7 +139,7 @@ Other filament settings only. Elephant's foot, cooling and similar problems belo
 
 ### Guided vs. automatic mode
 
-- **Orca 2.5.x (guided):** plugins can't open the Calibration dialogs. You open each test from the *Calibration* menu, set the values shown and press OK. At the end you press **Save** in Orca.
+- **Orca 2.5.x (guided):** plugins can't open the Calibration dialogs. You open each test from the *Calibration* menu, set the values shown and press OK. Before each test and at the end you press **Save** in Orca; the wizard says where.
 - **Orca with `orca.host.tools` (currently master/nightly; automatic):** a *Launch automatically* button generates and slices each test for you, the profile is saved at the end without the Save step, and *Open next to Prepare* also switches to the Prepare tab. This path is covered by tests with a fake Orca, but not yet tested in a real nightly.
 
 ## Install
@@ -174,35 +193,20 @@ python test_filament_calibrator.py   # prints "ok"
 
 No test framework is needed: plain asserts, standard library only.
 
-CI runs the tests and checks the page's JavaScript syntax on every push and pull request.
+CI runs the tests and checks the page's JavaScript syntax on every push and pull request. It also checks that the changelog has a section for the plugin version, written as plain text (no asterisks or backticks, since Orca does not render Markdown) and under 3900 characters (the plugin hub cuts at 4000).
 
 ### Releasing
 
 1. Bump `version` in the header of `filament_calibrator_any.py`.
-2. Add a `## 0.2.0` section to [CHANGELOG.md](CHANGELOG.md) with what changed.
-3. Commit and push `main`, then push the tag in a separate push: `git tag 0.2.0 && git push origin 0.2.0`. Tags carry the bare version, without a `v`.
+2. Add a `## <version>` section to [CHANGELOG.md](CHANGELOG.md) with what changed.
+3. Commit and push `main`, then push the tag in a separate push: `git tag <version> && git push origin <version>`. Tags carry the bare version, without a `v`.
 4. Open the draft release on GitHub and press **Publish release**.
 
 The release workflow checks that the tag matches the plugin version, runs the tests, takes the release notes from that version's section of the changelog (or, if there is none, from the commits since the previous tag), and leaves a draft GitHub release with `filament_calibrator_any.py` attached. Publishing it runs a second workflow that uploads the same file and notes as a new version on the OrcaCloud plugin hub, through the repository connection set up in the hub (*Edit plugin → GitHub publishing*); no secrets are needed. The tag must be higher than the version already on the hub.
 
-Results are rounded as decimals, half up (4.25 → 4.3), not with binary floating point. *Will save* shows the formula with your numbers. Every value is checked against Orca's limits before it is written (for example flow ratio above 0 and up to 2, pressure advance 0–2), whether it was computed or edited by hand.
-
-Orca builds the YOLO and max volumetric speed tests with the flow ratio of the first nozzle variant. On printers whose filament has more than one variant, the wizard corrects for that: YOLO becomes `current + modifier × current / first-variant flow`, and max volumetric speed is multiplied by `current / first-variant flow`. With a single variant both are the formulas above.
-
-Warnings under *Will save*:
-
-- **Max volumetric speed:** the test failed from the base, or it never failed, so the maximum is only a lower bound.
-- **Retraction:**
-  - the measurement is within 0.05 mm of a section change;
-  - the strings reached the top of the tower.
-- **Part size:** shrinkage was capped at 50 or 150%.
-- **Holes and contours:** X and Y differ.
-
 ## Limitations
 
-- In 2.5.x, applied values are not saved to disk until you press Save. When a test creates a new project, Orca asks whether to keep unsaved changes; if they were discarded, the wizard notices at the next reading, before generating a test and before saving. It shows current vs. calibrated values and lets you choose. This covers every setting the wizard uses, including ones you changed yourself in Orca, since the test was printed with them. The wizard cannot know which profile a printed test actually used, so pick the values you printed with. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
-- *Export to ask an AI for help* (on each step, in the summary and for each past calibration) copies a Markdown text to paste into an AI such as Claude or ChatGPT when the results do not convince you: a ready-made request, your setup, the filament values at start and now, and for each test the Orca test and range, your reading, the formula with your numbers and the result. It also lists the steps you undid with Back and the discarded values you picked. You can edit the text and add what you see in your prints. Only calibration settings go in: no print hosts, accounts or paths. Nothing is sent anywhere.
-- *Copy diagnostics* (on each step and on error screens) copies the plugin and Orca versions, the printer, the filament and the session, without print hosts or credentials, to paste into a bug report. Nothing is sent anywhere.
+- In 2.5.x, applied values are not saved to disk until you press Save, which is why the wizard asks you to save before each test and checks it. If the values were lost anyway (for example Discard pressed before saving), *I saved it* applies them again and asks once more. Values discarded some other way are noticed at the next reading, before generating a test and before saving. It shows current vs. calibrated values and lets you choose. This covers every setting the wizard uses, including ones you changed yourself in Orca, since the test was printed with them. The wizard cannot know which profile a printed test actually used, so pick the values you printed with. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
 - While Orca's calibration dialog is open, the panel next to Prepare can be read but not clicked: the dialog blocks the whole window.
 - The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
@@ -215,4 +219,4 @@ Warnings under *Will save*:
 
 ## Research
 
-`nuevo_plugin.md`, `alternativas_mcp_skill.md` and `reports/` hold the research (in Spanish) that led to building this as a native plugin.
+`reports/` and `research_notes/` hold the research (in Spanish) that led to building this as a native plugin.

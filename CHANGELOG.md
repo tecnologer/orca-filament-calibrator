@@ -6,26 +6,30 @@ Orca shows the changelog as plain text, so write it without Markdown emphasis or
 
 ## 0.2.5
 
-Fixes from a review of the formulas and of how each result is applied.
+Fixes from a review of the formulas and of how each result is applied, and a new export to ask an AI for help.
 
+- Fix: when a test created its project, Orca asked about unsaved changes, and Discard lost the values already applied, so the next test ran without them. Before each test the wizard now asks you to save the filament, step by step, checks that it was saved and tells you to press Discard. It also undoes what each Orca test writes into the filament.
 - Fix: a negative hole or contour compensation (part too big) blocked the step. It now reaches the summary. The guide values can no longer be edited, since you copy them by hand.
 - Fix: confirming a reading right after changing it could save the values of the previous preview. Now only the fields you edit by hand are sent, and a late preview is ignored.
-- Fix: Back only moved to the previous step, so repeating a reading applied the correction twice (for example 0.98, then 1.029, then 1.08). It now undoes the step, also in the profile.
-- Fix: values are checked against Orca's limits before they are written, whether they were computed or edited by hand (for example flow ratio up to 2). A reading that is not a printed block is rejected. An unreadable value in the profile counts as missing, not as 0.
+- Fix: Back only moved to the previous step, so repeating a reading applied the correction twice. It now undoes the step, also in the profile.
+- Fix: values are checked against Orca's limits before they are written, whether they were computed or edited by hand. A reading that is not a printed block is rejected. An unreadable value in the profile counts as missing, not as 0.
 - Fix: the check for discarded values now covers every setting the wizard uses, including ones changed in Orca before the step. It also runs before generating a test. If you keep the current values, Restore keeps a change you made yourself.
 - Fix: on printers with more than one nozzle variant, YOLO flow and max volumetric speed now account for Orca building those tests with the first variant's flow ratio.
 - Fix: max volumetric speed accepts heights up to where Orca cuts the tower. It warns when the test failed from the base and when it never failed.
-- Fix: pressure advance is repeated by comparing the final flow ratio with the one it was measured with, in thousandths, so 0.91 to 0.94 counts the same as 0.98 to 1.01. The step warns when adaptive pressure advance is on.
+- Fix: pressure advance is repeated by comparing the final flow ratio with the one it was measured with, in thousandths. The step warns when adaptive pressure advance is on.
 - Fix: a PEI plate already at the material minimum no longer blocks the bed step, and the first layer no longer drops below that minimum.
 - Fix: rounding is decimal, half up, so 4.25 becomes 4.3.
-- Temperature: the first layer keeps its difference from the other layers (new first layer = chosen + current first layer - current other layers) instead of copying the chosen temperature.
+- Flow passes: tick every block that ties. Pass 1 uses the highest, pass 2 the average; blocks with a gap are refused. If pass 2 lands on the block pass 1 turned down, it asks whether they looked almost the same and can use the midpoint. The export lists the ticked blocks. A short reading guide sits next to the blocks, with a warning for transparent filament.
+- Custom level: flow ratio is one tick with a choice inside, the one-test YOLO or the 2 passes (the default). The ticks no longer stick to their labels in Orca.
+- Fix: Spanish and Portuguese wording. For example, the Portuguese retraction warnings now say "comprimento" for length.
+- Temperature: the first layer keeps its difference from the other layers instead of copying the chosen temperature.
 - Formulas: “Will save” shows the formula with your numbers. After the coarse flow pass, it also shows the range the fine pass will test.
 - Warnings: a retraction reading close to a section change, strings up to the top of the tower, and part size capped at 50 or 150%.
-- Holes and contours: the outer width is measured in X and in Y. The average is used, with a warning when they differ by more than 0.1 mm.
-- History: saves what was actually written, including values edited in the summary, with the readings that explain it. The summary also shows whether pressure advance was turned on.
+- Holes and contours: the outer width is measured in X and in Y. The average is used, warning if they differ by over 0.1 mm.
+- History: saves what was actually written, including values edited in the summary, with the readings that explain it.
 - Restore: says which settings could not be restored because they had no original value.
-- Export to ask an AI for help: on each step, in the summary and for each past calibration. It copies a ready-made request with your setup, each test with the range you printed, what you read, the formula and the result, the steps you repeated and the discarded values you picked. You can edit it and add what you see in your prints. Print hosts, accounts and paths are left out, and nothing is sent anywhere.
-- Removed the retraction tower reader for G-code, which nothing used: Orca 2.5.4 does not let plugins read the sliced G-code.
+- Copy to ask an AI for help: on each step, in the summary and for each past calibration. It copies a ready-made request with your setup, each test with its range, reading, formula and result and the values Orca has now. If Orca cannot copy it, the text appears so you can edit it. Hosts, accounts and paths are left out; nothing is sent.
+- Removed the unused G-code reader for the retraction tower.
 
 ## 0.2.4
 
