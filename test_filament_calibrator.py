@@ -21,6 +21,7 @@ class FakePreset:
     def __init__(self, label, cfg, visible=True, compatible=True, default=False):
         self._label, self.cfg, self.name = label, cfg, label
         self.is_visible, self.is_compatible, self.is_default = visible, compatible, default
+        self.is_dirty, self.is_system = False, False      # Orca: cambios sin guardar; preset de sistema
 
     def label(self):
         return self._label
@@ -91,6 +92,7 @@ def _install_fake_orca():
 
         def commit(self):
             FAKE.preset(FAKE.current).cfg.update(self.staged)
+            FAKE.preset(FAKE.current).is_dirty = True
             FAKE.commits.append((self.slot, dict(self.staged)))
 
     def begin_update(slot, name=""):
@@ -166,7 +168,7 @@ def _install_fake_orca():
 _install_fake_orca()
 
 import filament_calibrator_any as fc  # noqa: E402
-from filament_calibrator_any import (I18N, custom_steps, CUSTOM, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
+from filament_calibrator_any import (I18N, reading_of, pass2_doubt, TEST_WRITES, test_cleanup, custom_steps, CUSTOM, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
                                      filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_params, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
@@ -977,11 +979,13 @@ def check_problem():
 
 
 def check_custom():
-    assert list(CUSTOM) == ["temp", "mvs", "pa", "flow", "retraction"]            # las de Exhaustivo
-    assert custom_steps(list(CUSTOM)) == LEVELS["thorough"]                        # todas: igual que Exhaustivo
+    assert list(CUSTOM) == ["temp", "mvs", "pa", "yolo", "flow", "retraction"]    # las de Exhaustivo + YOLO
+    assert custom_steps([k for k in CUSTOM if k != "yolo"]) == LEVELS["thorough"]  # todas menos YOLO: Exhaustivo
+    assert custom_steps(["yolo"]) == ["flow_yolo"]
+    assert custom_steps(["retraction", "yolo", "temp"]) == ["temp", "flow_yolo", "retraction"]
     assert custom_steps(["retraction", "temp"]) == ["temp", "retraction"]          # en el orden de siempre
     assert custom_steps(["flow"]) == ["flow_pass1", "flow_pass2"]                  # las dos pasadas juntas
-    for bad in ([], None, ["nope"], ["shrink"]):
+    for bad in ([], None, ["nope"], ["shrink"], ["yolo", "flow"], ["pa", "flow", "yolo"]):   # flujo: una sola forma
         try:
             custom_steps(bad)
         except ValueError:
@@ -999,16 +1003,158 @@ def check_custom():
     assert s.steps == ["pa", "flow_pass1", "flow_pass2", "pa"]
 
 
+def check_test_cleanup():
+    snap = {"nozzle_temperature": "220,225", "nozzle_temperature_initial_layer": "225,230",
+            "slow_down_layer_time": "8", "filament_max_volumetric_speed": None}
+    # la prueba de temperatura puso su temperatura inicial en las dos variantes: la otra vuelve a la suya
+    assert test_cleanup("temp", snap, {"nozzle_temperature": "215"}, 0) == {
+        "nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "225,230"}
+    assert test_cleanup("mvs", snap, {}, 1) == {"slow_down_layer_time": "8"}      # sin valor de antes: no se toca
+    assert test_cleanup("flow_yolo", snap, {}, 0) == {} and test_cleanup("pa", {}, {}, 0) == {}
+    assert set(TEST_WRITES["pa"]) == {"filament_retract_when_changing_layer", "filament_wipe", "slow_down_layer_time"}
+
+
+def _orca_saves():
+    """El usuario pulsa Guardar en el filamento."""
+    FAKE.preset(FAKE.current).is_dirty = False
+
+
+def check_reading_of():
+    assert reading_of("flow_pass1", 0, {"picks": [0, -5]}, {}) == 0               # empate: el más alto, la fina cubre los dos
+    assert reading_of("flow_pass2", 0, {"picks": [-2, -3, -4]}, {}) == -3          # fina: el promedio
+    assert reading_of("flow_pass2", 0, {"picks": [-3, -2]}, {}) == -2.5
+    assert reading_of("flow_pass2", 0, {"picks": [-1, -7]}, {}) is None            # separados: revisar de nuevo
+    assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "same"}, {}) == -3 # casi iguales: el punto medio
+    assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "unsure"}, {}) == -3
+    assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "clear"}, {}) == -6
+    assert reading_of("flow_pass2", -4, {}, {}) == -4 and reading_of("pa", 0.04, {"picks": [0.02]}, {}) == 0.04
+    for bad in ([-3.5], []):
+        try:
+            reading_of("flow_pass2", 0, {"picks": bad}, {})
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    assert compute("flow_pass2", -2.5, {"filament_flow_ratio": "1"}, {})["filament_flow_ratio"] == "0.975"
+    one, tie = [{"step": "flow_pass1", "extra": {"picks": [-5]}}], [{"step": "flow_pass1", "extra": {"picks": [0, -5]}}]
+    assert pass2_doubt(one, -5) and pass2_doubt(one, -9) and not pass2_doubt(one, -4)
+    assert not pass2_doubt(tie, -9) and not pass2_doubt([], -9)
+    assert pass2_doubt([{"step": "flow_pass1", "extra": {}}], -6)                # 0.2.4: un solo bloque elegido
+    es = I18N["es"]
+    e = {"step": "flow_pass2", "reading": -3, "extra": {"picks": [-6], "doubt": "same"}}
+    assert fc._ai_reading(e, es) == f"-3 % ({es['ai_picks']}: -6; {es['ai_doubt_same']})"
+    e = {"step": "flow_pass2", "reading": -3, "extra": {"picks": [-2, -3, -4]}}
+    assert fc._ai_reading(e, es) == f"-3 % ({es['ai_picks']}: -2, -3, -4)"
+    assert fc._ai_reading({"step": "flow_pass2", "reading": -3, "extra": {"picks": [-3]}}, es) == "-3 %"
+
+
+def check_read_guide():
+    es = I18N["es"]
+    guide = [es[k] for k in ("read_light", "read_nail", "read_gaps", "read_ridges")]
+    for name, step in (("Generic PLA", "flow_yolo"), ("CR-PETG Transparent", "flow_pass1"), ("eSun PETG Translucent", "flow_pass2")):
+        s = Session(filament=name, slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1"}, steps=[step])
+        view = step_view(s, es)
+        assert view["read"] == guide, step
+        assert view.get("read_warn") == (None if name == "Generic PLA" else es["read_transparent"]), name
+    for name in ("Polymaker PETG Clear", "Sunlu PLA Crystal", "PETG Transparente"):
+        s = Session(filament=name, slot=1, level="custom", bowden=False, base={}, steps=["flow_yolo"])
+        assert step_view(s, es)["read_warn"] == es["read_transparent"], name
+    s = Session(filament="CR-PETG Transparent", slot=1, level="custom", bowden=False, base={}, steps=["pa"])
+    view = step_view(s, es)
+    assert "read" not in view and "read_warn" not in view          # solo en los bloques de flujo
+    assert "uña" not in es["how_flow"] and "surcos" not in es["how_flow"]    # los criterios viven en la guía
+
+
+def check_wizard_flow_picks():
+    es = I18N["es"]
+    FAKE.reset()
+    FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "1"
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["flow"]})
+    assert step["multi"] is True and step["ask"] == es["ask_flow_pass1"]
+    step, = talk({"action": "reading", "value": -15, "overrides": {}, "extra": {"picks": [-15, -5]}})
+    assert step["error"] is True and step["notice"] == es["err_gap"] and step["title"] == es["name_flow_pass1"]
+    step, = talk({"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}})
+    assert step["title"] == es["name_flow_pass2"] and step["multi"] is True
+    doubt, = talk({"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6]}})
+    assert doubt == {"screen": "doubt", "text": es["doubt_q"].format(base="0.95", value="0.893"),
+                     "same": "0.922", "clear": "0.893"}
+    FAKE.commits = []
+    summary, = talk({"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6], "doubt": "unsure"}})
+    assert summary["screen"] == "summary" and FAKE.commits[0][1]["filament_flow_ratio"] == "0.922"
+    assert summary["notice"].endswith(es["doubt_yolo"])
+    talk({"action": "reset"})
+
+
+def check_wizard_save():
+    es = I18N["es"]
+    FAKE.reset()
+    fil = FAKE.preset("Conjure PLA Silk @K1")
+    fil.cfg.update(slow_down_layer_time="8", filament_wipe="1")
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"})
+    assert "save" not in step                                       # nada sin guardar: la primera prueba sigue
+    fil.cfg.update(nozzle_temperature="230,230", nozzle_temperature_initial_layer="230,230")   # lo que pone la prueba
+    FAKE.commits = []
+    step, = talk({"action": "reading", "value": 215, "overrides": {}})
+    assert step["title"] == es["name_mvs"]                          # lo que puso la propia prueba no es un descarte
+    assert FAKE.commits == [(1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "220,230"})]
+    assert step["save"] == {"name": "Conjure PLA Silk @K1", "new": False}   # guardar antes de la siguiente prueba
+    assert all(es[k] for k in ("save_title", "save_why", "save_open", "save_click", "save_name_new", "save_name_same",
+                               "btn_saved", "save_ok", "save_not_yet", "save_lost"))
+    step, = talk({"action": "check_saved"})                          # todavía sin guardar
+    assert step["error"] is True and step["notice"] == es["save_not_yet"] and "save" in step
+    _orca_saves()
+    step, = talk({"action": "check_saved"})
+    assert step["error"] is False and step["notice"] == es["save_ok"] and "save" not in step
+
+    fil.cfg.update(filament_max_volumetric_speed="200", slow_down_layer_time="0")   # prueba de flujo máximo
+    FAKE.commits = []
+    step, = talk({"action": "reading", "value": 20, "overrides": {}})
+    assert step["title"] == es["name_pa"] and FAKE.commits[0][1]["slow_down_layer_time"] == "8"
+    _discard("filament_max_volumetric_speed", None)                 # pulsó Discard en vez de guardar
+    fil.cfg["filament_max_volumetric_speed"] = "200"
+    fil.is_dirty = False
+    FAKE.commits = []
+    step, = talk({"action": "check_saved"})
+    assert step["error"] is True and step["notice"] == es["save_lost"] and "save" in step
+    assert "filament_max_volumetric_speed" in FAKE.commits[0][1]    # el plugin lo volvió a aplicar
+
+    fil.is_system = True                                            # un filamento de sistema: Guardar pide un nombre nuevo
+    assert talk({"action": "resume"})[0]["save"]["new"] is True
+    assert talk({"action": "resume"})[0]["save"]["name"].startswith("Conjure PLA Silk @K1 - ")
+
+    fil.cfg.update(filament_wipe="0")                               # prueba de PA creada y luego cancelada
+    FAKE.commits = []
+    talk({"action": "restore"})
+    assert FAKE.commits[0][1]["filament_wipe"] == "1"                 # lo que dejó la prueba sin leer
+    assert "slow_down_layer_time" not in FAKE.commits[0][1]             # ya estaba de vuelta: no se reescribe
+
+
+def check_wizard_save_guide_step():
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["holes"]})
+    step, = talk({"action": "reading", "value": 99, "overrides": {}})   # contracción: sin prueba de Orca
+    assert "save" not in step                                       # pasos sin prueba de Orca: no hay proyecto nuevo
+
+
 def check_wizard_custom():
     FAKE.reset()
     start, = talk({"action": "reset"})
     es = I18N["es"]
     assert start["tests"] == [["temp", es["name_temp"]], ["mvs", es["name_mvs"]], ["pa", es["name_pa"]],
-                              ["flow", es["custom_flow"]], ["retraction", es["name_retraction"]]]
+                              ["yolo", es["custom_yolo"]], ["flow", es["custom_flow"]],
+                              ["retraction", es["name_retraction"]]]
+    assert start["flow_label"] == es["name_flow_yolo"]                            # la casilla que agrupa las dos formas
+    assert start["exclusive"] == ["flow", "yolo"]                                # la página no deja marcar ambas
+    assert all(lang["custom_yolo"] and lang["custom_how"] for lang in I18N.values())
+    assert es["custom_yolo"] == "YOLO (1 prueba)" and es["custom_flow"] == "2 pasadas"   # opciones bajo "Flow ratio"
     err, = talk({"action": "start", "filament": "Generic PETG @K1", "level": "custom", "tests": []})
     assert err["error"] is True and FAKE.current == "Conjure PLA Silk @K1"      # nada cambió
     step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["mvs", "pa"]})
     assert step["steps"] == [es["name_mvs"], es["name_pa"]]
+    talk({"action": "reset"})
+    err, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["yolo", "flow"]})
+    assert err["error"] is True
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["yolo"]})
+    assert step["steps"] == [es["name_flow_yolo"]]
     assert "custom" in talk({"action": "diagnostic"})[0]["text"]
 
 
@@ -1471,14 +1617,36 @@ def check_ai_report():
     v.record(-10)
     v.record(0.03)
     text = fc.ai_report({}, AI_PRINTER, asdict(v), es)
+    assert f"{es['d_accels']} {es['empty']} ·" in text and f"{es['d_print_numbers']} {es['checked']}" in text
+    assert f"{es['d_pa_step']} 0.005 ·" in text                               # con valor: valor y unidad
     assert es["ai_direct"] in text and text.count(es["ai_verify"]) == 1 and f"3. {es['name_pa']} ({es['ai_verify']})" in text
 
     old = fc.ai_report({}, ("", {}), {"filament": "PLA", "values": {"pressure_advance": "0.04"},
-                                      "readings": [{"step": "pa", "reading": 0.04}]}, es)   # historial de 0.2.4
-    assert f"| {es['k_pressure_advance']} | - | 0.04 |" in old and f"{es['ai_formula']}: -" in old
-    assert f"## {es['ai_undone']}" not in old
+                                      "readings": [{"step": "pa", "reading": 0.04}]}, es)   # historial de 0.2.5 sin base
+    assert f"| {es['k_pressure_advance']} | 0.04 |" in old and f"{es['ai_formula']}: -" in old
+    assert es["ai_start"] not in old and f"{es['ai_extruder']}: -" not in old   # sin columna ni dato vacíos
+    assert f"## {es['ai_undone']}" not in old and old.startswith(es["ai_intro"])
+
+    # Historial de 0.2.4: solo valores. No se prometen pruebas que no hay (prueba en Orca, 25-12-2026).
+    legacy = fc.ai_report({}, ("Creality K1C 0.4 192.168.0.186", {"printer_model": "Creality K1C"}),
+                          {"filament": "CR-PETG Transparent", "values": {"hot_plate_temp": "62"}}, es)
+    assert legacy.startswith(es["ai_intro_values"]) and es["ai_old"] in legacy
+    assert f"| {es['k_hot_plate_temp']} | 62 °C |" in legacy and "CR-PETG Transparent\n" in legacy
+    assert "192.168" not in legacy and "Creality K1C 0.4" in legacy          # la IP del nombre no sale
+    live = fc.ai_report({}, AI_PRINTER, asdict(s), es, {"nozzle_temperature": "215", "filament_retraction_length": "nil",
+                                                         "pressure_advance": ""})   # el perfil en Orca ahora
+    tail = live.split(f"## {es['ai_live']}")[1]
+    assert live.index(f"## {es['ai_live']}") > live.index(f"## {es['ai_notices']}")   # va al final
+    assert f"| {es['k_nozzle_temperature']} | 215 °C |" in tail and es["printer_value"] in tail
+    assert f"| {es['ai_setting']} | {es['drift_col_current']} |" in tail
+    assert es["k_pressure_advance"] not in tail and f"| {es['ai_now']} |" in live    # vacío: no se lista
+    assert f"## {es['ai_live']}" not in text                                         # sin datos de Orca, sin tabla
+    fresh = Session(filament="PLA", slot=1, level="quick", bowden=False, base={"pressure_advance": "0.02"})
+    text = fc.ai_report({}, AI_PRINTER, asdict(fresh), es)                   # exportado antes de la primera lectura
+    assert text.startswith(es["ai_intro_values"]) and es["ai_no_tests"] in text and es["ai_start"] in text
     empty = fc.ai_report({}, ("", {}), {}, es)                                             # sin nada
-    assert empty.startswith(es["ai_intro"]) and f"{es['ai_printer']}: - (-)" in empty and "OrcaSlicer -" in empty
+    assert f"{es['ai_nozzle']}: -\n" in empty                                        # sin dato: sin unidad
+    assert empty.startswith(es["ai_intro_values"]) and es["ai_old"] in empty and f"{es['ai_printer']}: - (-)" in empty and "OrcaSlicer -" in empty
     assert [fc._ai_reading({"step": st, "reading": r}, es) for st, r in
             (("flow_yolo", 0.03), ("flow_pass2", 0), ("flow_pass1", -10), ("pa", 0.04))] == ["+0.03", "0 %", "-10 %", "0.04"]
 
@@ -1493,6 +1661,8 @@ def check_wizard_ai_report():
     assert report["screen"] == "ai_report" and "Creality K1" in report["text"] and "0.04" in report["text"]
     assert "OrcaSlicer 2.5.4" in report["text"]
     assert "192.168.1.9" not in report["text"] and FAKE.commits == []
+    live = report["text"].split(f"## {es['ai_live']}")[1]                # lo que tiene Orca, variante activa
+    assert f"| {es['k_nozzle_temperature']} | 220 °C |" in live and f"| {es['k_pressure_advance']} | 0.04 |" in live
 
     del FAKE.preset("Conjure PLA Silk @K1").cfg["pressure_advance"]          # Orca descartó la PA
     d, = talk({"action": "reading", "value": 0, "overrides": {}})
@@ -1505,6 +1675,10 @@ def check_wizard_ai_report():
     report, = talk({"action": "ai_report", "history": 0})        # desde el historial, sin sesión
     assert es["ai_drift_current"] in report["text"] and f"1. {es['name_pa']}" in report["text"]
     assert es["ai_direct"] in report["text"]                     # el historial guarda el extruder
+    assert f"| {es['k_nozzle_temperature']} | 220 °C |" in report["text"].split(f"## {es['ai_live']}")[1]
+    FAKE.current = "Generic PETG @K1"                            # otro filamento activo: su perfil no es el de la entrada
+    report, = talk({"action": "ai_report", "history": 0})
+    assert es["ai_live"] not in report["text"]
     assert screens(talk({"action": "ai_report"})) == ["start"]  # sin sesión ni historial elegido
     assert FAKE.commits == []                                    # exportar no escribe nada
 
@@ -1686,6 +1860,12 @@ if __name__ == "__main__":
     check_instances()
     check_custom()
     check_wizard_custom()
+    check_reading_of()
+    check_wizard_flow_picks()
+    check_read_guide()
+    check_test_cleanup()
+    check_wizard_save()
+    check_wizard_save_guide_step()
     check_shrink()
     check_restore()
     check_i18n()

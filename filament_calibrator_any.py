@@ -69,10 +69,12 @@ SYMPTOMS = {
     "sticks": ["bed"],
     "holes": ["shrink", "xy"],   # la contracción escala toda la pieza: va primero
 }
-# Modo "Personalizado": el usuario elige entre las pruebas de Exhaustivo. El flujo va en sus dos
-# pasadas juntas: la segunda afina la primera.
-CUSTOM = {"temp": ["temp"], "mvs": ["mvs"], "pa": ["pa"], "flow": ["flow_pass1", "flow_pass2"],
-          "retraction": ["retraction"]}
+# Modo "Personalizado": el usuario elige entre las pruebas de Exhaustivo, más el flujo YOLO. El flujo
+# va de una sola forma: YOLO, o sus dos pasadas juntas (la segunda afina la primera).
+CUSTOM = {"temp": ["temp"], "mvs": ["mvs"], "pa": ["pa"], "yolo": ["flow_yolo"],
+          "flow": ["flow_pass1", "flow_pass2"], "retraction": ["retraction"]}
+CUSTOM_EXCLUSIVE = ("flow", "yolo")   # dos formas de medir lo mismo: solo una
+CUSTOM_ORDER = [step for steps in CUSTOM.values() for step in steps]
 GUIDE_STEPS = {"xy"}   # pasos que calculan valores de otro perfil: se muestran, no se escriben
 STEP_ORDER = ["temp", "mvs", "pa", "flow_yolo", "retraction", "shrink", "xy", "bed"]
 NO_TEST = {"shrink", "xy", "bed"}   # pasos sin prueba de Orca: se mide o se elige en la página
@@ -105,7 +107,9 @@ def steps_for(symptoms):
 
 
 def custom_steps(tests):
-    return _pick(tests, CUSTOM, LEVELS["thorough"])
+    if set(CUSTOM_EXCLUSIVE) <= set(tests or []):
+        raise ValueError(f"choice: {tests!r}")
+    return _pick(tests, CUSTOM, CUSTOM_ORDER)
 
 # Claves de filamento que el wizard lee como base y puede escribir.
 KEYS = [
@@ -684,9 +688,53 @@ def compute(step, reading, cur, p):
     if not lo - 1e-9 <= reading <= hi + 1e-9:
         raise ValueError(f"{fmt(reading)} fuera de rango [{fmt(lo)}, {fmt(hi)}]")
     choices = reading_choices(step, p)
-    if choices and not any(abs(reading - c) < 1e-6 for c in choices):
-        raise ValueError(f"{fmt(reading)} no es un valor impreso")
+    if choices and step not in MULTI_PICK and not any(abs(reading - c) < 1e-6 for c in choices):
+        raise ValueError(f"{fmt(reading)} no es un valor impreso")    # las pasadas promedian: caen entre bloques
     return fn(reading, cur, p)
+
+
+# Pasadas de flujo: se marcan todos los bloques que empatan. En la gruesa manda el más alto (la fina baja
+# de 0 a -9 %, así cubre los dos); en la fina, el promedio.
+MULTI_PICK = {"flow_pass1": max, "flow_pass2": lambda xs: round(sum(xs) / len(xs), 2)}
+DOUBT_PCT = -5    # los bloques de la gruesa van de 5 en 5: desde aquí la fina cae sobre el vecino que perdió
+
+
+def reading_of(step, value, extra, p):
+    """La lectura del paso: `value`, o la que sale de los bloques marcados (extra["picks"]).
+    None si los marcados no son vecinos. Con "casi iguales" (doubt), el punto medio entre las pasadas."""
+    picks = extra.get("picks")
+    if step not in MULTI_PICK or picks is None:
+        return float(value)
+    choices = reading_choices(step, p)
+    idx = sorted({choices.index(x) for x in picks}) or [choices.index(None)]   # ValueError: no impreso o vacío
+    if idx[-1] - idx[0] >= len(idx):
+        return None
+    reading = MULTI_PICK[step](picks)
+    return reading / 2 if extra.get("doubt") in ("same", "unsure") else reading
+
+
+def pass2_doubt(readings, reading):
+    """La gruesa tuvo un solo ganador y la fina cae sobre el bloque vecino que perdió: preguntar."""
+    p1 = [len(e["extra"].get("picks", [None])) for e in readings if e["step"] == "flow_pass1"]
+    return p1 == [1] and reading <= DOUBT_PCT
+
+# Claves del filamento que cada prueba de Orca escribe al crearse (Plater.cpp, 2.5.4: calib_temp,
+# calib_max_vol_speed, _calib_pa_pattern y _calib_pa_tower). Flujo y retracción no tocan el filamento.
+# Tras la lectura el plugin las devuelve a su valor, para que el usuario guarde solo lo calibrado.
+TEST_WRITES = {
+    "temp": ("nozzle_temperature", "nozzle_temperature_initial_layer"),
+    "mvs": ("filament_max_volumetric_speed", "slow_down_layer_time"),
+    "pa": ("filament_retract_when_changing_layer", "filament_wipe", "slow_down_layer_time"),
+}
+TEST_TOUCHED = sorted({k for keys in TEST_WRITES.values() for k in keys})
+
+
+def test_cleanup(step, snapshot, values, index):
+    """Valores crudos que deshacen lo que la prueba de `step` puso en el filamento: el de antes de la
+    calibración y, si la sesión calibró la clave, con su valor en la columna de la variante activa."""
+    return {k: variant_set(snapshot[k], index, values[k]) if k in values and k in KEYS else snapshot[k]
+            for k in TEST_WRITES.get(step, ()) if snapshot.get(k) is not None}
+
 
 UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow")  # lo que Atrás restaura
 
@@ -709,6 +757,8 @@ class Session:
     guide: dict = field(default_factory=dict)       # pasos de guía: valores que no se escriben
     undone: list = field(default_factory=list)      # lecturas deshechas con Atrás (sin su "undo")
     drift: list = field(default_factory=list)       # elecciones ante valores descartados: {step, choice, keys}
+    snapshot: dict = field(default_factory=dict)    # TEST_TOUCHED crudos al empezar: para deshacer lo que pone cada prueba
+    unsaved: bool = False                           # el filamento tiene cambios sin guardar: guardar antes de otra prueba
 
     def __post_init__(self):
         if not self.steps:
@@ -844,7 +894,12 @@ I18N = {
         "how_temp": "Cada bloque de la torre se imprimió a una temperatura (de abajo hacia arriba baja de 5 en 5 °C). Elige el bloque con puentes limpios, voladizo sin caerse, superficie uniforme y sin hilos. Si varios se ven bien, elige el del medio. Opcional: intenta romper la torre con las manos; si se parte fácil en un bloque, esa temperatura es demasiado fría.",
         "how_mvs": "Usa un vernier o una regla y mide desde la cama hasta la altura donde la pared empieza a fallar: aparecen huecos, la superficie se vuelve mate o rugosa, o las capas se separan. Escribe esa altura; el plugin calcula el flujo y le resta un 15 % de margen.",
         "how_pa": "Cada patrón tiene su valor impreso al lado. Elige el que tenga la punta de la esquina más definida y el ancho de línea más parejo: sin bulto en la punta ni hueco justo después. Míralo con luz rasante. Si dudas entre dos, elige el menor.",
-        "how_flow": "Cada bloque tiene impreso su modificador. Elige el de superficie superior más lisa: pasa el dedo y mírala inclinada contra la luz. Sin surcos ni huecos entre líneas (falta flujo) y sin crestas ni rugosidad (sobra flujo). Si dos empatan, elige el de menor valor.",
+        "how_flow": "Cada bloque tiene impreso su modificador. Elige el de superficie superior más lisa, con la guía junto a los bloques. En las pasadas, si varios empatan, márcalos todos.",
+        "read_light": "Luz de lado: pon la pieza junto a una lámpara e inclínala; la luz rasante marca cada línea.",
+        "read_nail": "Pasa la uña por encima: en el mejor bloque se desliza sin saltos.",
+        "read_gaps": "Huecos o surcos entre líneas: falta material.",
+        "read_ridges": "Crestas o bordes levantados entre líneas: sobra material.",
+        "read_transparent": "Tu filamento parece transparente: la superficie cuesta más de leer y es normal que varios bloques empaten. Confía más en la uña que en la vista.",
         "how_retraction": "Usa un vernier o una regla y mide desde la cama hasta la altura donde ya no aparecen hilos. Cada milímetro de torre sube la retracción un paso; el plugin calcula la longitud. Si la medida cae justo en un cambio de sección, ajusta el valor en «Se guardará». La torre de Orca no cambia la velocidad: modifícala solo si ya sabes qué valor usar.",
         "example_retraction": "Ejemplo: con inicio {start} mm y paso {step} mm, si mides {h} mm se guarda {v} mm.",
         "example_mvs": "Ejemplo: con inicio {start} mm³/s y paso {step} mm³/s, si mides {h} mm se guarda {v} mm³/s (ya con el margen).",
@@ -934,12 +989,16 @@ I18N = {
         "btn_diag": "Copiar diagnóstico",
         "diag_copied": "Diagnóstico copiado. Pégalo en tu reporte; no incluye hosts de impresión ni credenciales.",
         "diag_manual": "No se pudo copiar solo. Selecciona el texto y cópialo (Ctrl+C):",
-        "btn_ai": "Exportar para pedir ayuda a una IA",
+        "btn_ai": "Copiar para pedir ayuda a una IA",
         "ai_edit": "Revisa o cambia el texto antes de copiarlo. No incluye hosts de impresión, cuentas ni rutas.",
         "ai_notes": "¿Qué ves en tus impresiones?",
         "btn_copy": "Copiar",
-        "ai_copied": "Copiado. Pégalo en la IA que uses (Claude, ChatGPT…).",
+        "ai_copied": "Copiado. Pégalo en la IA que uses (Claude, ChatGPT…) y cuéntale qué ves en tus impresiones.",
         "ai_intro": "Estoy calibrando un filamento en OrcaSlicer con el plugin Filament Calibrator. Abajo están mi equipo, cada prueba con el rango que imprimí, lo que leí, la fórmula y el resultado. Los resultados no me convencen: ¿qué puede estar mal y qué probarías?",
+        "ai_intro_values": "Estoy calibrando un filamento en OrcaSlicer con el plugin Filament Calibrator. Abajo están mi equipo y los valores del filamento. Los resultados no me convencen: ¿qué puede estar mal y qué probarías?",
+        "ai_no_tests": "Todavía no registré ninguna prueba en esta calibración.",
+        "ai_old": "Esta calibración la guardó una versión anterior del plugin: solo quedan los valores finales, sin las pruebas ni las lecturas.",
+        "ai_value": "Valor guardado",
         "ai_equipment": "Equipo",
         "ai_printer": "Impresora",
         "ai_nozzle": "Boquilla",
@@ -949,7 +1008,8 @@ I18N = {
         "ai_filament": "Filamento",
         "ai_setting": "Ajuste",
         "ai_start": "Al empezar",
-        "ai_now": "Ahora",
+        "ai_now": "Después de las pruebas",
+        "ai_live": "Valores actuales del filamento en Orca",
         "ai_tests": "Pruebas, en orden",
         "ai_test": "Prueba de Orca",
         "ai_reading": "Lo que leí",
@@ -958,10 +1018,13 @@ I18N = {
         "ai_saved": "Guardado (editado a mano)",
         "ai_guide": "Solo se mostró para el perfil de proceso; no se guardó.",
         "ai_outer": "exterior",
+        "ai_picks": "bloques marcados",
+        "ai_doubt_same": "casi iguales a la pasada 1: punto medio",
+        "ai_doubt_unsure": "no estaba seguro: punto medio",
         "ai_verify": "PA de verificación tras cambiar el flujo",
         "ai_undone": "Pasos deshechos con Atrás y repetidos",
         "ai_notices": "Valores descartados por Orca",
-        "ai_drift_session": "volví a aplicar los calibrados",
+        "ai_drift_session": "volví a aplicar los valores calibrados",
         "ai_drift_current": "seguí con los valores de Orca",
         "ai_at_finish": "Al guardar",
         "btn_start": "Empezar",
@@ -970,7 +1033,17 @@ I18N = {
         "btn_launch": "Generar prueba automáticamente",
         "btn_finish": "Aplicar perfil",
         "step_of": "Paso {n} de {total}",
-        "keep_changes": "Si Orca pregunta por cambios sin guardar, elige conservarlos/transferirlos.",
+        "keep_changes": "Si Orca pregunta «Some presets are modified», pulsa Discard (Descartar). Tu filamento ya está guardado: así solo se borran los ajustes de la prueba anterior.",
+        "save_title": "Antes de la siguiente prueba, guarda el filamento",
+        "save_why": "Al crear la prueba, Orca pregunta qué hacer con los cambios sin guardar. Si el filamento ya está guardado, no se pierde nada de lo calibrado.",
+        "save_open": "En la barra lateral, pasa el ratón sobre el filamento y pulsa el icono del lápiz («Click to edit preset»). Se abre la configuración del filamento.",
+        "save_click": "Arriba, junto al nombre del filamento, pulsa el icono de guardar (el disquete). Se abre la ventana «Save preset».",
+        "save_name_new": "Este filamento viene con Orca y no se puede sobrescribir, por eso pide un nombre. Borra el que propone, escribe {name} y pulsa OK.",
+        "save_name_same": "Deja el nombre como está ({name}) y pulsa OK. Si Orca pregunta si quieres reemplazarlo, di que sí.",
+        "btn_saved": "Ya lo guardé",
+        "save_ok": "Filamento guardado. Ya puedes crear la siguiente prueba.",
+        "save_not_yet": "Orca todavía tiene cambios sin guardar en el filamento. Sigue los pasos de arriba y vuelve a pulsar «Ya lo guardé».",
+        "save_lost": "Los valores calibrados se habían perdido (quizá se pulsó Discard antes de guardar). Los volví a aplicar: guarda el filamento ahora.",
         "auto_ready": "Prueba generada y laminada. Revisa la placa y pulsa Imprimir.",
         "auto_failed": "No se pudo generar automáticamente; hazlo desde el menú.",
         "applied": "{step} aplicado: {values}",
@@ -1019,9 +1092,15 @@ I18N = {
         "ask_temp": "Temperatura del mejor bloque (°C):",
         "ask_mvs": "Altura (mm) donde la superficie pierde calidad o falla:",
         "ask_pa": "Valor de PA impreso junto al patrón más nítido:",
-        "ask_flow_yolo": "Modificador del bloque más liso (p. ej. -0.02):",
-        "ask_flow_pass1": "Modificador del bloque más liso (-20 a 20):",
-        "ask_flow_pass2": "Modificador del bloque más liso (-9 a 0):",
+        "ask_flow_yolo": "Modificador del bloque más liso; si dos empatan, el de menor valor:",
+        "err_gap": "Marcaste bloques separados. Revísalos de nuevo: si dos empatan, los de en medio también deberían verse igual.",
+        "doubt_q": "En la pasada 1 elegiste {base}, y no el bloque de al lado, más bajo. Ahora elegiste {value}, que queda cerca de ese bloque. ¿Se veían casi iguales?",
+        "btn_doubt_same": "Sí, casi iguales: usar {v} (punto medio)",
+        "btn_doubt_clear": "No, este es claramente mejor: usar {v}",
+        "btn_doubt_unsure": "No estoy seguro: usar {v}",
+        "doubt_yolo": "Como no estabas seguro, se usó el punto medio. Si tus piezas no te convencen, haz después la prueba YOLO (nivel Personalizado) para afinarlo.",
+        "ask_flow_pass1": "¿Cuáles se ven y se sienten mejor? Si no notas diferencia, marca todos los que empaten.",
+        "ask_flow_pass2": "¿Cuáles se ven y se sienten mejor? Si no notas diferencia, marca todos los que empaten.",
         "ask_retraction": "Altura (mm) donde empieza la primera sección sin hilos:",
         "level_problem": "Tengo un problema: corrige solo lo que falla",
         "choose_symptoms": "¿Qué falla en tus impresiones? Puedes elegir varios.",
@@ -1036,7 +1115,9 @@ I18N = {
         "err_symptom": "Elige al menos un problema.",
         "level_custom": "Personalizado: elige qué pruebas correr",
         "choose_tests": "¿Qué pruebas quieres correr? Van en el orden de siempre.",
-        "custom_flow": "Flow ratio en 2 pasadas",
+        "custom_how": "Cómo medirlo",
+        "custom_yolo": "YOLO (1 prueba)",
+        "custom_flow": "2 pasadas",
         "err_custom": "Elige al menos una prueba.",
         "name_shrink": "Tamaño de la pieza",
         "purpose_shrink": "Algunos materiales se encogen al enfriarse y las piezas salen más chicas (o más grandes) que el modelo. La contracción (XY) del filamento hace que Orca escale la pieza para compensarlo.",
@@ -1066,7 +1147,7 @@ I18N = {
         "xy_result": "Valores para tu perfil de proceso (no se guardan)",
         "xy_where": "Ponlos en la pestaña del proceso → Calidad → Precisión → «Compensación de contornos en X-Y» y «Compensación en X-Y de huecos», y guarda el perfil de proceso.",
         "guide_title": "Valores para tu perfil de proceso",
-        "xy_not_saved": "El wizard no cambia el perfil de proceso; restaurar tampoco los toca.",
+        "xy_not_saved": "El asistente no cambia el perfil de proceso; restaurar tampoco los toca.",
         "err_ratio": "Las medidas difieren más de un 20 %; revísalas.",
         "k_filament_shrink": "Contracción (XY)",
         "k_hot_plate_temp": "Cama PEI lisa",
@@ -1078,7 +1159,7 @@ I18N = {
         "btn_keep": "Terminar sin restaurar",
         "btn_restore": "Restaurar valores originales",
         "restored": "Valores originales restaurados: {values}",
-        "restore_missing": "Sin valor original, no se pudo restaurar: {keys}. Revísalos en el perfil.",
+        "restore_missing": "Sin valor original, no se pudieron restaurar: {keys}. Revísalos en el perfil.",
         "history": "Calibraciones anteriores",
         "btn_reapply": "Aplicar de nuevo",
     },
@@ -1098,7 +1179,12 @@ I18N = {
         "how_temp": "Each block of the tower was printed at one temperature (going up it drops by 5 °C). Pick the block with clean bridges, overhangs that do not droop, an even surface and no strings. If several look good, pick the middle one. Optional: try to snap the tower by hand; if it breaks easily at a block, that temperature is too cold.",
         "how_mvs": "Use calipers or a ruler and measure from the bed up to the height where the wall starts to fail: gaps appear, the surface turns matte or rough, or layers split. Enter that height; the plugin works out the flow and takes 15% off as a safety margin.",
         "how_pa": "Each pattern has its value printed next to it. Pick the one with the sharpest corner tip and the most even line width: no bulge at the tip and no gap right after it. Look at it under raking light. If torn between two, pick the lower.",
-        "how_flow": "Each block has its modifier printed on it. Pick the one with the smoothest top surface: run a finger over it and tilt it against the light. No grooves or gaps between lines (too little flow) and no ridges or roughness (too much flow). If two tie, pick the lower value.",
+        "how_flow": "Each block has its modifier printed on it. Pick the one with the smoothest top surface, using the guide next to the blocks. In the passes, if several tie, tick them all.",
+        "read_light": "Light from the side: hold the part next to a lamp and tilt it; grazing light shows every line.",
+        "read_nail": "Run a fingernail over it: on the best block it glides without bumps.",
+        "read_gaps": "Gaps or grooves between lines: too little material.",
+        "read_ridges": "Ridges or raised edges between lines: too much material.",
+        "read_transparent": "Your filament looks transparent: the surface is harder to read and it is normal for several blocks to tie. Trust your fingernail more than your eyes.",
         "how_retraction": "Use calipers or a ruler and measure from the bed up to the height where strings stop appearing. Each millimetre of tower adds one retraction step; the plugin works out the length. If the measurement lands right on a section change, adjust the value under \u201cWill save\u201d. Orca's tower does not vary the speed: change it only if you already know which value to use.",
         "example_retraction": "Example: with start {start} mm and step {step} mm, measuring {h} mm saves {v} mm.",
         "example_mvs": "Example: with start {start} mm³/s and step {step} mm³/s, measuring {h} mm saves {v} mm³/s (margin included).",
@@ -1188,12 +1274,16 @@ I18N = {
         "btn_diag": "Copy diagnostics",
         "diag_copied": "Diagnostics copied. Paste them into your report; they include no print hosts or credentials.",
         "diag_manual": "Could not copy automatically. Select the text and copy it (Ctrl+C):",
-        "btn_ai": "Export to ask an AI for help",
+        "btn_ai": "Copy to ask an AI for help",
         "ai_edit": "Review or change the text before copying it. It includes no print hosts, accounts or paths.",
         "ai_notes": "What do you see in your prints?",
         "btn_copy": "Copy",
-        "ai_copied": "Copied. Paste it into the AI you use (Claude, ChatGPT…).",
+        "ai_copied": "Copied. Paste it into the AI you use (Claude, ChatGPT…) and tell it what you see in your prints.",
         "ai_intro": "I'm calibrating a filament in OrcaSlicer with the Filament Calibrator plugin. Below are my setup and each test with the range I printed, what I read, the formula and the result. I'm not happy with the results: what could be wrong and what would you try?",
+        "ai_intro_values": "I'm calibrating a filament in OrcaSlicer with the Filament Calibrator plugin. Below are my setup and the filament values. I'm not happy with the results: what could be wrong and what would you try?",
+        "ai_no_tests": "I have not recorded any test in this calibration yet.",
+        "ai_old": "An older version of the plugin saved this calibration: only the final values are left, without the tests or readings.",
+        "ai_value": "Saved value",
         "ai_equipment": "Setup",
         "ai_printer": "Printer",
         "ai_nozzle": "Nozzle",
@@ -1203,7 +1293,8 @@ I18N = {
         "ai_filament": "Filament",
         "ai_setting": "Setting",
         "ai_start": "At start",
-        "ai_now": "Now",
+        "ai_now": "After the tests",
+        "ai_live": "Current filament values in Orca",
         "ai_tests": "Tests, in order",
         "ai_test": "Orca test",
         "ai_reading": "What I read",
@@ -1212,6 +1303,9 @@ I18N = {
         "ai_saved": "Saved (edited by hand)",
         "ai_guide": "Only shown for the process profile; not saved.",
         "ai_outer": "outer",
+        "ai_picks": "blocks ticked",
+        "ai_doubt_same": "almost the same as pass 1: midpoint",
+        "ai_doubt_unsure": "not sure: midpoint",
         "ai_verify": "PA check after the flow change",
         "ai_undone": "Steps undone with Back and repeated",
         "ai_notices": "Values Orca discarded",
@@ -1224,7 +1318,17 @@ I18N = {
         "btn_launch": "Generate test automatically",
         "btn_finish": "Apply profile",
         "step_of": "Step {n} of {total}",
-        "keep_changes": "If Orca asks about unsaved changes, choose to keep/transfer them.",
+        "keep_changes": "If Orca asks \"Some presets are modified\", press Discard. Your filament is already saved, so this only clears the settings of the previous test.",
+        "save_title": "Save the filament before the next test",
+        "save_why": "When it creates the test, Orca asks what to do with unsaved changes. If the filament is already saved, nothing you calibrated is lost.",
+        "save_open": "In the sidebar, hover over the filament and click the pencil icon (\"Click to edit preset\"). The filament settings open.",
+        "save_click": "At the top, next to the filament name, click the save icon (the floppy disk). The \"Save preset\" window opens.",
+        "save_name_new": "This filament comes with Orca and cannot be overwritten, so Orca asks for a name. Delete the one it suggests, type {name} and press OK.",
+        "save_name_same": "Leave the name as it is ({name}) and press OK. If Orca asks whether to replace it, say yes.",
+        "btn_saved": "I saved it",
+        "save_ok": "Filament saved. You can create the next test now.",
+        "save_not_yet": "Orca still has unsaved changes in the filament. Follow the steps above and press \"I saved it\" again.",
+        "save_lost": "The calibrated values had been lost (maybe Discard was pressed before saving). I applied them again: save the filament now.",
         "auto_ready": "Test generated and sliced. Check the plate and press Print.",
         "auto_failed": "Could not generate it automatically; use the menu.",
         "applied": "{step} applied: {values}",
@@ -1273,9 +1377,15 @@ I18N = {
         "ask_temp": "Temperature of the best block (°C):",
         "ask_mvs": "Height (mm) where the surface degrades or fails:",
         "ask_pa": "PA value printed next to the sharpest pattern:",
-        "ask_flow_yolo": "Modifier of the smoothest block (e.g. -0.02):",
-        "ask_flow_pass1": "Modifier of the smoothest block (-20 to 20):",
-        "ask_flow_pass2": "Modifier of the smoothest block (-9 to 0):",
+        "ask_flow_yolo": "Modifier of the smoothest block; if two tie, the lower one:",
+        "err_gap": "You ticked blocks that are not next to each other. Check them again: if two tie, the ones in between should look the same too.",
+        "doubt_q": "In pass 1 you picked {base}, not the lower block next to it. Now you picked {value}, which is close to that block. Did they look almost the same?",
+        "btn_doubt_same": "Yes, almost the same: use {v} (midpoint)",
+        "btn_doubt_clear": "No, this one is clearly better: use {v}",
+        "btn_doubt_unsure": "I'm not sure: use {v}",
+        "doubt_yolo": "Since you were not sure, the midpoint was used. If your prints do not convince you, run the YOLO test later (Custom level) to fine-tune it.",
+        "ask_flow_pass1": "Which ones look and feel best? If you see no difference, tick all that tie.",
+        "ask_flow_pass2": "Which ones look and feel best? If you see no difference, tick all that tie.",
         "ask_retraction": "Height (mm) where the first stringing-free section starts:",
         "level_problem": "I have a problem: fix only what fails",
         "choose_symptoms": "What goes wrong in your prints? You can pick several.",
@@ -1290,7 +1400,9 @@ I18N = {
         "err_symptom": "Pick at least one problem.",
         "level_custom": "Custom: pick which tests to run",
         "choose_tests": "Which tests do you want to run? They run in the usual order.",
-        "custom_flow": "Flow ratio, 2 passes",
+        "custom_how": "How to measure it",
+        "custom_yolo": "YOLO (1 test)",
+        "custom_flow": "2 passes",
         "err_custom": "Pick at least one test.",
         "name_shrink": "Part size",
         "purpose_shrink": "Some materials shrink as they cool, so parts come out smaller (or bigger) than the model. The filament's Shrinkage (XY) makes Orca scale the part to make up for it.",
@@ -1352,15 +1464,20 @@ I18N = {
         "how_temp": "Cada bloco da torre foi impresso em uma temperatura (de baixo para cima cai de 5 em 5 °C). Escolha o bloco com pontes limpas, saliência sem cair, superfície uniforme e sem fios. Se vários parecerem bons, escolha o do meio. Opcional: tente quebrar a torre com as mãos; se ela parte fácil em um bloco, essa temperatura está fria demais.",
         "how_mvs": "Use um paquímetro ou uma régua e meça da mesa até a altura em que a parede começa a falhar: aparecem falhas, a superfície fica fosca ou áspera, ou as camadas se separam. Digite essa altura; o plugin calcula o fluxo e desconta 15 % de margem.",
         "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se ficar entre dois, escolha o menor.",
-        "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa: passe o dedo e olhe inclinado contra a luz. Sem sulcos nem falhas entre linhas (falta fluxo) e sem cristas nem aspereza (sobra fluxo). Se dois empatarem, escolha o de menor valor.",
+        "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa, com o guia junto aos blocos. Nas passadas, se vários empatarem, marque todos.",
+        "read_light": "Luz de lado: coloque a peça perto de uma lâmpada e incline; a luz rasante marca cada linha.",
+        "read_nail": "Passe a unha por cima: no melhor bloco ela desliza sem saltos.",
+        "read_gaps": "Falhas ou sulcos entre linhas: falta material.",
+        "read_ridges": "Cristas ou bordas levantadas entre linhas: sobra material.",
+        "read_transparent": "Seu filamento parece transparente: a superfície é mais difícil de ler e é normal vários blocos empatarem. Confie mais na unha do que na vista.",
         "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d. A torre do Orca não varia a velocidade: altere-a só se você já souber qual valor usar.",
-        "example_retraction": "Exemplo: com início {start} mm e passo {step} mm, se você medir {h} mm salva-se {v} mm.",
-        "example_mvs": "Exemplo: com início {start} mm³/s e passo {step} mm³/s, se você medir {h} mm salva-se {v} mm³/s (já com a margem).",
-        "limit_retraction": "Os fios continuaram até o topo: a maior longitude não os eliminou, então não é uma solução. Seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
+        "example_retraction": "Exemplo: com início {start} mm e passo {step} mm, se você medir {h} mm, o valor salvo é {v} mm.",
+        "example_mvs": "Exemplo: com início {start} mm³/s e passo {step} mm³/s, se você medir {h} mm, o valor salvo é {v} mm³/s (já com a margem).",
+        "limit_retraction": "Os fios continuaram até o topo: o maior comprimento não os eliminou, então não é uma solução. Seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
         "limit_mvs": "A impressora não falhou dentro da faixa: você só sabe que o máximo é pelo menos este valor. Repita com uma faixa mais alta se precisar.",
         "pass2_range": "A passada fina testará de {lo} a {hi}: se achar que o melhor fluxo fica fora, escolha outro bloco.",
         "limit_mvs_low": "Falhou desde a base: o início da faixa já era demais. Confira a alimentação do filamento ou repita com um início mais baixo; este valor não é confiável.",
-        "limit_retraction_edge": "Sua medida está a menos de 0,05 mm de uma mudança de seção: pode corresponder a qualquer uma das duas longitudes vizinhas. Olhe bem a torre nesse ponto e corrija o valor em “Será salvo” se precisar.",
+        "limit_retraction_edge": "Sua medida está a menos de 0,05 mm de uma mudança de seção: pode corresponder a qualquer um dos dois comprimentos vizinhos. Olhe bem a torre nesse ponto e corrija o valor em “Será salvo” se precisar.",
         "limit_shrink": "O resultado saiu da faixa do Orca (50–150 %) e foi limitado: a peça continuará com algum erro. Confira a medida ou a compensação XY.",
         "pa_adaptive": "Este filamento tem o Pressure Advance adaptativo ativado: o Orca usa o modelo dele e ignora o valor fixo calibrado aqui. Desative-o no filamento se quiser usar este valor.",
         "menu_temp": "Temperatura",
@@ -1394,7 +1511,7 @@ I18N = {
         "d_accels": "Acelerações",
         "d_speeds": "Velocidades",
         "empty": "vazio",
-        "empty_hint": "Deixe vazios no Orca os campos vazios.",
+        "empty_hint": "Os campos vazios ficam vazios no Orca.",
         "d_test_type": "Tipo de teste",
         "d_start_retr": "Retração inicial",
         "d_end_retr": "Retração final",
@@ -1427,7 +1544,7 @@ I18N = {
         "level_quick": "Rápido (~2 impressões): PA + Fluxo",
         "level_standard": "Padrão (~5-6): Temp, MVS, PA, Fluxo, Retração",
         "level_thorough": "Completo (~7-8): Padrão com fluxo em 2 passadas",
-        "resume": "Há uma sessão não terminada para {filament} (passo {n} de {total}).",
+        "resume": "Há uma sessão inacabada para {filament} (passo {n} de {total}).",
         "btn_resume": "Continuar",
         "btn_new": "Começar de novo",
         "drift_title": "Valores descartados",
@@ -1435,19 +1552,23 @@ I18N = {
         "drift_col_current": "Atual no Orca",
         "drift_col_session": "Calibrado",
         "drift_use_session": "Usar os da calibração",
-        "drift_use_current": "Seguir com os atuais",
-        "drift_kept": "Se seguir com os atuais, os valores calibrados ficam guardados e você pode aplicá-los no final; só se perdem se você iniciar uma nova calibração do zero.",
+        "drift_use_current": "Continuar com os atuais",
+        "drift_kept": "Se continuar com os atuais, os valores calibrados ficam guardados e você pode aplicá-los no final; só se perdem se você iniciar uma nova calibração do zero.",
         "unused_title": "Valores calibrados que você não está usando",
         "use_calibrated": "Usar os da calibração",
         "btn_diag": "Copiar diagnóstico",
-        "diag_copied": "Diagnóstico copiado. Cole no seu relato; não inclui hosts de impressão nem credenciais.",
+        "diag_copied": "Diagnóstico copiado. Cole no seu relatório de erro; não inclui hosts de impressão nem credenciais.",
         "diag_manual": "Não foi possível copiar sozinho. Selecione o texto e copie (Ctrl+C):",
-        "btn_ai": "Exportar para pedir ajuda a uma IA",
+        "btn_ai": "Copiar para pedir ajuda a uma IA",
         "ai_edit": "Revise ou altere o texto antes de copiar. Não inclui hosts de impressão, contas nem caminhos.",
         "ai_notes": "O que você vê nas suas impressões?",
         "btn_copy": "Copiar",
-        "ai_copied": "Copiado. Cole na IA que você usa (Claude, ChatGPT…).",
+        "ai_copied": "Copiado. Cole na IA que você usa (Claude, ChatGPT…) e conte o que você vê nas suas impressões.",
         "ai_intro": "Estou calibrando um filamento no OrcaSlicer com o plugin Filament Calibrator. Abaixo estão meu equipamento e cada teste com a faixa que imprimi, o que li, a fórmula e o resultado. Os resultados não me convencem: o que pode estar errado e o que você testaria?",
+        "ai_intro_values": "Estou calibrando um filamento no OrcaSlicer com o plugin Filament Calibrator. Abaixo estão meu equipamento e os valores do filamento. Os resultados não me convencem: o que pode estar errado e o que você testaria?",
+        "ai_no_tests": "Ainda não registrei nenhum teste nesta calibração.",
+        "ai_old": "Uma versão anterior do plugin salvou esta calibração: só restam os valores finais, sem os testes nem as leituras.",
+        "ai_value": "Valor salvo",
         "ai_equipment": "Equipamento",
         "ai_printer": "Impressora",
         "ai_nozzle": "Bico",
@@ -1457,7 +1578,8 @@ I18N = {
         "ai_filament": "Filamento",
         "ai_setting": "Ajuste",
         "ai_start": "No início",
-        "ai_now": "Agora",
+        "ai_now": "Depois dos testes",
+        "ai_live": "Valores atuais do filamento no Orca",
         "ai_tests": "Testes, em ordem",
         "ai_test": "Teste do Orca",
         "ai_reading": "O que li",
@@ -1466,10 +1588,13 @@ I18N = {
         "ai_saved": "Salvo (editado à mão)",
         "ai_guide": "Só foi mostrado para o perfil de processo; não foi salvo.",
         "ai_outer": "externo",
+        "ai_picks": "blocos marcados",
+        "ai_doubt_same": "quase iguais à passada 1: ponto médio",
+        "ai_doubt_unsure": "sem certeza: ponto médio",
         "ai_verify": "PA de verificação após mudar o fluxo",
         "ai_undone": "Passos desfeitos com Voltar e repetidos",
         "ai_notices": "Valores descartados pelo Orca",
-        "ai_drift_session": "reapliquei os calibrados",
+        "ai_drift_session": "reapliquei os valores calibrados",
         "ai_drift_current": "continuei com os valores do Orca",
         "ai_at_finish": "Ao salvar",
         "btn_start": "Começar",
@@ -1478,7 +1603,17 @@ I18N = {
         "btn_launch": "Gerar teste automaticamente",
         "btn_finish": "Aplicar perfil",
         "step_of": "Passo {n} de {total}",
-        "keep_changes": "Se o Orca perguntar sobre alterações não salvas, escolha mantê-las/transferi-las.",
+        "keep_changes": "Se o Orca perguntar “Some presets are modified”, clique em Discard (Descartar). Seu filamento já está salvo: assim só se apagam os ajustes do teste anterior.",
+        "save_title": "Antes do próximo teste, salve o filamento",
+        "save_why": "Ao criar o teste, o Orca pergunta o que fazer com as alterações não salvas. Se o filamento já estiver salvo, nada do que foi calibrado se perde.",
+        "save_open": "Na barra lateral, passe o mouse sobre o filamento e clique no ícone do lápis (“Click to edit preset”). Abrem-se as configurações do filamento.",
+        "save_click": "No topo, ao lado do nome do filamento, clique no ícone de salvar (o disquete). Abre-se a janela “Save preset”.",
+        "save_name_new": "Este filamento vem com o Orca e não pode ser sobrescrito, por isso ele pede um nome. Apague o que ele sugere, digite {name} e clique em OK.",
+        "save_name_same": "Deixe o nome como está ({name}) e clique em OK. Se o Orca perguntar se quer substituí-lo, diga que sim.",
+        "btn_saved": "Já salvei",
+        "save_ok": "Filamento salvo. Já pode criar o próximo teste.",
+        "save_not_yet": "O Orca ainda tem alterações não salvas no filamento. Siga os passos acima e clique de novo em “Já salvei”.",
+        "save_lost": "Os valores calibrados tinham se perdido (talvez Discard tenha sido clicado antes de salvar). Apliquei-os de novo: salve o filamento agora.",
         "auto_ready": "Teste gerado e fatiado. Confira a placa e clique em Imprimir.",
         "auto_failed": "Não foi possível gerar automaticamente; use o menu.",
         "applied": "{step} aplicado: {values}",
@@ -1527,9 +1662,15 @@ I18N = {
         "ask_temp": "Temperatura do melhor bloco (°C):",
         "ask_mvs": "Altura (mm) em que a superfície perde qualidade ou falha:",
         "ask_pa": "Valor de PA impresso ao lado do padrão mais nítido:",
-        "ask_flow_yolo": "Modificador do bloco mais liso (ex.: -0.02):",
-        "ask_flow_pass1": "Modificador do bloco mais liso (-20 a 20):",
-        "ask_flow_pass2": "Modificador do bloco mais liso (-9 a 0):",
+        "ask_flow_yolo": "Modificador do bloco mais liso; se dois empatarem, o de menor valor:",
+        "err_gap": "Você marcou blocos separados. Confira de novo: se dois empatam, os do meio também deveriam parecer iguais.",
+        "doubt_q": "Na passada 1 você escolheu {base}, e não o bloco ao lado, mais baixo. Agora escolheu {value}, que fica perto desse bloco. Pareciam quase iguais?",
+        "btn_doubt_same": "Sim, quase iguais: usar {v} (ponto médio)",
+        "btn_doubt_clear": "Não, este é claramente melhor: usar {v}",
+        "btn_doubt_unsure": "Não tenho certeza: usar {v}",
+        "doubt_yolo": "Como você não tinha certeza, foi usado o ponto médio. Se suas peças não convencerem, faça depois o teste YOLO (nível Personalizado) para ajustar.",
+        "ask_flow_pass1": "Quais parecem e se sentem melhores? Se não notar diferença, marque todos que empatarem.",
+        "ask_flow_pass2": "Quais parecem e se sentem melhores? Se não notar diferença, marque todos que empatarem.",
         "ask_retraction": "Altura (mm) onde começa a primeira seção sem fios:",
         "level_problem": "Tenho um problema: corrigir só o que falha",
         "choose_symptoms": "O que dá errado nas suas impressões? Você pode escolher vários.",
@@ -1544,7 +1685,9 @@ I18N = {
         "err_symptom": "Escolha pelo menos um problema.",
         "level_custom": "Personalizado: escolha quais testes rodar",
         "choose_tests": "Quais testes você quer rodar? Eles seguem a ordem de sempre.",
-        "custom_flow": "Flow ratio em 2 passadas",
+        "custom_how": "Como medir",
+        "custom_yolo": "YOLO (1 teste)",
+        "custom_flow": "2 passadas",
         "err_custom": "Escolha pelo menos um teste.",
         "name_shrink": "Tamanho da peça",
         "purpose_shrink": "Alguns materiais encolhem ao esfriar e as peças saem menores (ou maiores) que o modelo. A contração (XY) do filamento faz o Orca escalar a peça para compensar.",
@@ -1572,7 +1715,7 @@ I18N = {
         "limit_xy_axes": "X e Y diferem mais de 0,1 mm: usa-se a média, mas um único ajuste não corrige os dois eixos. Confira a tensão das correias ou o esquadro da impressora antes de compensar.",
         "xy_current": "Valores atuais no seu perfil de processo: contornos {contour} mm, furos {hole} mm. O resultado já os soma.",
         "xy_result": "Valores para o seu perfil de processo (não são salvos)",
-        "xy_where": "Coloque-os na aba do processo → Qualidade → Precisão → «Compensação de contornos XY» e «Compensação de furos XY», e salve o perfil de processo.",
+        "xy_where": "Coloque-os na aba do processo → Qualidade → Precisão → “Compensação de contornos XY” e “Compensação de furos XY”, e salve o perfil de processo.",
         "guide_title": "Valores para o seu perfil de processo",
         "xy_not_saved": "O assistente não altera o perfil de processo; restaurar também não mexe neles.",
         "err_ratio": "As medidas diferem mais de 20 %; confira-as.",
@@ -1643,15 +1786,30 @@ def diagnostic(info, printer, filament, session):
 AI_PRINTER_KEYS = ("printer_model", "nozzle_diameter", "printer_extruder_variant")
 
 
+def _ai_row(r, tr):
+    """[etiqueta, valor, unidad, tipo] de dialog_texts -> "Etiqueta valor unidad"; vacío y casillas en palabras."""
+    if r[3:] == ["check"]:
+        return f"{r[0]} {tr['checked']}"
+    return f"{r[0]} {tr['empty']}" if r[1] == "" else " ".join(filter(None, (r[0], str(r[1]), r[2])))
+
+
 def _ai_dialog(e, data, tr):
     """La prueba de Orca con el rango que se imprimió; '' sin diálogo (medidas) o sin parámetros (0.2.4)."""
     try:
         d = dialog_texts(e["step"], e["params"], data.get("bowden"), data.get("kind", "PLA"), tr)
     except (KeyError, ValueError):
         return ""
-    groups = [f"{g['label']}: {g['radio']}" if "radio" in g else
-              " · ".join(" ".join(filter(None, map(str, r[:3]))) for r in g["rows"]) for g in d["groups"]]
+    groups = [f"{g['label']}: {g['radio']}" if "radio" in g else " · ".join(_ai_row(r, tr) for r in g["rows"])
+              for g in d["groups"]]
     return f"{d['menu']} ({'; '.join(groups)})"
+
+
+def _pick_notes(r, x, tr):
+    """Bloques marcados si la lectura salió de ellos, y la respuesta a "¿casi iguales?"."""
+    picks = x.get("picks") or [r]
+    notes = ([f"{tr['ai_picks']}: {', '.join(fmt(v) for v in picks)}"] if picks != [r] else []) + \
+        ([tr["ai_doubt_" + x["doubt"]]] if x.get("doubt") in ("same", "unsure") else [])
+    return "; ".join(notes)
 
 
 def _ai_reading(e, tr):
@@ -1660,6 +1818,9 @@ def _ai_reading(e, tr):
                                   REPORT_UNITS.get(e["step"]))))
     if "plate" in x:
         text += f" ({tr['plate_' + x['plate']]})"
+    notes = _pick_notes(r, x, tr)
+    if notes:
+        text += f" ({notes})"
     if "outer_x" in x:
         text += f" · {tr['ai_outer']}: X {fmt(x['outer_x'])} mm, Y {fmt(x['outer_y'])} mm"
     return text
@@ -1702,22 +1863,39 @@ def _ai_tests(readings, data, tr):
 
 
 def _ai_filament(data, tr):
-    base = data.get("base") or {}
-    now = {**base, **(data.get("values") or {})}
+    """Al empezar y ahora; sin `base` (historial de 0.2.4 y anteriores) solo lo que se guardó."""
+    base = data.get("base")
+    now = {**(base or {}), **(data.get("values") or {})}
     def cell(d, k):
         return "-" if d.get(k) in (None, "") else show_value(k, d[k], tr)
+    if base is None:
+        return [f"| {tr['ai_setting']} | {tr['ai_value']} |", "|---|---|",
+                *(f"| {tr.get('k_' + k, k)} | {cell(now, k)} |" for k in KEYS if k in now)]
     return [f"| {tr['ai_setting']} | {tr['ai_start']} | {tr['ai_now']} |", "|---|---|---|",
             *(f"| {tr.get('k_' + k, k)} | {cell(base, k)} | {cell(now, k)} |" for k in KEYS if k in now)]
+
+
+# Una IP en el nombre del preset (p. ej. "K1C 0.4 192.168.0.186") es un host de impresión.
+# ponytail: solo IPv4 con puerto opcional; un nombre de host (k1c.local) pasaría.
+HOST_RE = re.compile(r"\s*\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 
 
 def _ai_equipment(info, printer, data, tr):
     name, cfg = printer
     model, nozzle, variant = (clean(cfg.get(k)) or "-" for k in AI_PRINTER_KEYS)
     bowden = data.get("bowden")
-    extruder = "-" if bowden is None else tr["ai_bowden" if bowden else "ai_direct"]
-    return [f"## {tr['ai_equipment']}", f"- {tr['ai_printer']}: {name or '-'} ({model})",
-            f"- {tr['ai_nozzle']}: {nozzle} mm", f"- {tr['ai_extruder']}: {extruder} · {variant}",
+    extruder = [tr["ai_bowden" if bowden else "ai_direct"]] if bowden is not None else []
+    extruder += [variant] if variant != "-" else []
+    return [f"## {tr['ai_equipment']}", f"- {tr['ai_printer']}: {HOST_RE.sub('', name).strip() or '-'} ({model})",
+            f"- {tr['ai_nozzle']}: {nozzle}{' mm' if nozzle != '-' else ''}", *([f"- {tr['ai_extruder']}: {' · '.join(extruder)}"] if extruder else []),
             f"- OrcaSlicer {info.get('version') or '-'} · Filament Calibrator {_plugin_version()}", ""]
+
+
+def _ai_intro(data, tr):
+    """Sin lecturas no se prometen pruebas, y se dice por qué faltan."""
+    if data.get("readings"):
+        return [tr["ai_intro"], ""]
+    return [tr["ai_intro_values"], "", tr["ai_no_tests" if "base" in data else "ai_old"], ""]
 
 
 def _ai_drift(drift, tr):
@@ -1726,17 +1904,26 @@ def _ai_drift(drift, tr):
         f" ({', '.join(tr.get('k_' + k, k) for k in d['keys'])})" for d in drift), ""]
 
 
-def ai_report(info, printer, data, tr):
+def _ai_live(live, tr):
+    """El perfil del filamento tal como está ahora en Orca: deja ver lo que Orca descartó o se cambió fuera."""
+    return [f"## {tr['ai_live']}", f"| {tr['ai_setting']} | {tr['drift_col_current']} |", "|---|---|",
+            *(f"| {tr.get('k_' + k, k)} | {show_value(k, live[k], tr)} |" for k in KEYS if live.get(k) not in (None, "")), ""]
+
+
+def ai_report(info, printer, data, tr, live=None):
     """Markdown para pedir consejo de impresión a una IA. `printer`: (nombre, {clave de AI_PRINTER_KEYS: valor});
-    `data`: una sesión (asdict) o una entrada del historial. Solo lleva claves de calibración: nada de hosts ni cuentas."""
-    lines = [tr["ai_intro"], "", *_ai_equipment(info, printer, data, tr),
-             f"## {tr['ai_filament']}: {data.get('filament') or '-'} ({data.get('kind') or '-'})",
-             *_ai_filament(data, tr), ""]
+    `data`: una sesión (asdict) o una entrada del historial; `live`: las KEYS del perfil en Orca ahora, o None.
+    Solo lleva claves de calibración: nada de hosts ni cuentas."""
+    kind = f" ({data['kind']})" if data.get("kind") else ""
+    lines = [*_ai_intro(data, tr), *_ai_equipment(info, printer, data, tr),
+             f"## {tr['ai_filament']}: {data.get('filament') or '-'}{kind}", *_ai_filament(data, tr), ""]
     for key, title in (("readings", "ai_tests"), ("undone", "ai_undone")):
         if data.get(key):
             lines += [f"## {tr[title]}", "", *_ai_tests(data[key], data, tr)]
     if data.get("drift"):
         lines += _ai_drift(data["drift"], tr)
+    if live:
+        lines += _ai_live(live, tr)
     return "\n".join(lines)
 
 
@@ -1772,6 +1959,11 @@ READING_UNITS = {"temp": "°C", "mvs": "mm", "retraction": "mm", "bed": "°C"}
 REPORT_UNITS = {**READING_UNITS, "flow_pass1": "%", "flow_pass2": "%", "shrink": "%", "xy": "mm"}
 
 
+READ_GUIDE = ("read_light", "read_nail", "read_gaps", "read_ridges")
+# Filamento transparente por el nombre del preset: la superficie cuesta más de leer.
+CLEAR_RE = re.compile(r"transpar|translu|clear|crystal|cristal", re.I)
+
+
 def step_view(s, tr, ctx=None):
     """Lo que la página necesita para dibujar el paso actual. `ctx`: datos de Orca que el paso necesita
     (la placa a marcar en `bed`, los valores del perfil de proceso en `xy`)."""
@@ -1788,6 +1980,7 @@ def step_view(s, tr, ctx=None):
         "steps": [tr[f"name_{x}"] for x in s.steps],
         "current": s.idx,
         "choices": None if choices is None else [[c, ("+" if signed and c > 0 else "") + fmt(c)] for c in choices],
+        "multi": s.step in MULTI_PICK,
         "unit": READING_UNITS.get(s.step, ""),
         "purpose": tr[f"purpose_{topic}"],
         "how": tr[f"how_{topic}"],
@@ -1800,6 +1993,10 @@ def step_view(s, tr, ctx=None):
     }
     if ctx.get("caution"):
         view["caution"] = tr[ctx["caution"]]
+    if topic == "flow":     # cómo leer los bloques, junto a ellos (los consejos se pueden ocultar)
+        view["read"] = [tr[k] for k in READ_GUIDE]
+        if CLEAR_RE.search(s.filament):
+            view["read_warn"] = tr["read_transparent"]
     view.update(_STEP_EXTRAS.get(s.step, _dialog_view)(s, p, tr, ctx))
     return view
 
@@ -2056,13 +2253,15 @@ th{text-align:left;font-size:13px;color:var(--orca-muted);font-weight:600}
 body{margin:0;font-family:var(--orca-font,system-ui,sans-serif);font-size:14px;line-height:1.5;background:var(--orca-bg);color:var(--orca-fg)}
 main{max-width:640px;margin:0 auto;padding:24px}
 h1{font-size:20px;margin:0}h1:focus{outline:none}h2{font-size:16px;margin:0 0 8px}
-.diag{margin-top:16px}.diag textarea{width:100%;box-sizing:border-box;margin-top:4px;font:12px/1.4 monospace;color:inherit;background:transparent;border:1px solid var(--orca-border);border-radius:6px}
+.read{margin:0 0 8px;padding-left:20px}.read li{margin-top:2px}.confirm.ask{border-color:var(--orca-border)}.doubt{display:flex;flex-direction:column;gap:8px}.tools{margin-top:24px;padding-top:16px;border-top:1px solid var(--orca-border)}.tools-row,.hist-act{display:flex;flex-wrap:wrap;gap:8px}.diag:empty{display:none}
+@media (max-width:480px){.tools-row button,.hist-act button{flex:1 1 100%}}   /* en el panel angosto se apilan: mismo ancho */
+.diag{margin-top:16px}.diag label{display:block;margin-top:8px}.diag textarea~button{margin-top:8px}#ai-n{font:inherit}.diag textarea{width:100%;box-sizing:border-box;margin-top:4px;font:12px/1.4 monospace;color:inherit;background:transparent;border:1px solid var(--orca-border);border-radius:6px}
 .sub,.help{color:var(--orca-muted)}.help{font-size:13px;margin:4px 0 0}
 .card{border:1px solid var(--orca-border);border-radius:8px;padding:16px;margin-top:16px}
 .stepper{display:flex;gap:4px;list-style:none;padding:0;margin:12px 0 4px}
 .stepper li{flex:1;height:4px;border-radius:2px;background:var(--orca-border)}
 .stepper li.done{background:var(--orca-accent);opacity:.55}.stepper li.cur{background:var(--orca-accent)}
-.howto{margin:0;padding-left:20px}.howto li{margin:4px 0}
+.howto{margin:0;padding-left:20px}.howto li{margin:4px 0}.pname{user-select:all;overflow-wrap:anywhere}
 .params{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px;margin:8px 0}
 .param{border:1px solid var(--orca-border);border-radius:6px;padding:8px;text-align:center}
 .param span{display:block;font-size:13px;color:var(--orca-muted)}
@@ -2086,8 +2285,8 @@ h1{font-size:20px;margin:0}h1:focus{outline:none}h2{font-size:16px;margin:0 0 8p
 .error{color:var(--err-ink);font-size:13px;margin:4px 0 0;min-height:1.5em}
 input[aria-invalid=true]{border-color:var(--err)!important}
 :focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--orca-accent)!important;outline-offset:2px}
-.level{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--orca-border);border-radius:8px;padding:12px;margin-top:8px;cursor:pointer}
-.level:has(input:checked){border-color:var(--orca-accent)}.level input{margin-top:4px}
+.level{display:flex;align-items:flex-start;border:1px solid var(--orca-border);border-radius:8px;padding:12px;margin-top:8px;cursor:pointer}
+.level:has(input:checked){border-color:var(--orca-accent)}.level input{margin:4px 12px 0 0;flex:none}
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}.actions .end{margin-left:auto;display:flex;gap:8px}
 button{min-height:32px;padding:6px 16px}
 button.secondary{background:transparent;color:var(--orca-fg);border-color:var(--orca-border)}
@@ -2096,10 +2295,11 @@ button.danger{background:var(--err);border-color:var(--err)}
 .notice.err{border-color:var(--err)}
 .notice.warn{border:2px solid var(--warn-ink);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
 .sym{border:0;padding:0 0 0 12px;margin:4px 0 0}.sym legend{font-weight:600;margin-top:8px}
-.symopt{display:flex;gap:8px;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin-top:4px}
+.symopt{display:flex;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin:4px 8px 0 0;flex:none}
+.sub{border:0;padding:0 0 0 24px;margin:2px 0 0}.sub legend{padding:0;margin-top:4px;font-weight:400;color:var(--orca-muted)}.sub:disabled{opacity:.5}
 .hist{list-style:none;margin:0;padding:0 12px 8px}
 .hist li{display:flex;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--orca-border)}
-.hist li div{flex:1;display:flex;flex-direction:column}.notice svg{flex:none;margin-top:2px}
+.hist li{flex-wrap:wrap}.hist+.diag{margin:0;padding:0 12px 12px}.hist-info{flex:1;min-width:12em;display:flex;flex-direction:column}.notice svg{flex:none;margin-top:2px}
 .confirm{margin-top:16px;padding:12px;border:1px solid var(--err);border-radius:6px}
 table{width:100%;margin-top:8px}td.num{font-variant-numeric:tabular-nums}
 .color-row{display:flex;gap:12px;align-items:center}
@@ -2204,19 +2404,26 @@ function viewStart(m){
   h+=m.symptoms.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="sym" value="${esc(k)}" aria-describedby="sym-err"><span>${esc(l)}</span></label>`).join("");
   h+=`<p class="error" id="sym-err" aria-live="polite"></p></fieldset>`;
   h+=`<fieldset id="tests" class="sym" hidden><legend>${esc(T.choose_tests)}</legend>`;
-  h+=m.tests.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="test" value="${esc(k)}" checked aria-describedby="test-err"><span>${esc(l)}</span></label>`).join("");
+  const ex=m.exclusive||[],how=m.tests.filter(([k])=>ex.includes(k));
+  const box=(k,l,on="")=>`<label class="symopt"><input type="checkbox" name="test" value="${esc(k)}" checked aria-describedby="test-err"${on}><span>${esc(l)}</span></label>`;
+  for(const [k,l] of m.tests){
+    if(!ex.includes(k))h+=box(k,l);
+    else if(k===how[0][0])   // flujo: una casilla y, dentro, una sola de sus formas (radio)
+      h+=box("",m.flow_label,` onchange="$('flow-how').disabled=!this.checked"`)+`<fieldset class="sub" id="flow-how"><legend>${esc(T.custom_how)}</legend>`
+        +how.map(([j,lj])=>`<label class="symopt"><input type="radio" name="flowhow" value="${esc(j)}" ${j===ex[0]?"checked":""}><span>${esc(lj)}</span></label>`).join("")+`</fieldset>`;
+  }
   h+=`<p class="error" id="test-err" aria-live="polite"></p></fieldset>`;
   h+=`</fieldset><div class="actions"><div class="end"><button onclick="startRun()">${esc(T.btn_start)}</button></div></div>`;
   if(m.history.length){
     h+=`<details class="tip history"><summary>${ICON_INFO}<span>${esc(T.history)} (${m.history.length})</span>${CHEVRON}</summary><ul class="hist">`;
-    h+=m.history.map((r,i)=>`<li><div><b>${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><button class="secondary" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button>${aiBtn(`,history:${i}`)}</li>`).join("");
+    h+=m.history.map((r,i)=>`<li><div class="hist-info"><b id="hist-${i}">${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><div class="hist-act"><button class="secondary" aria-describedby="hist-${i}" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button>${aiBtn(`,history:${i}`,`hist-${i}`)}</div></li>`).join("");
     h+=`</ul><div class="diag" id="ai"></div></details>`;
   }
   return h;
 }
 const level=()=>document.querySelector('input[name=lvl]:checked').value;
 function toggleSym(){$("sym").hidden=level()!=="problem";$("tests").hidden=level()!=="custom";}
-const picked=n=>[...document.querySelectorAll(`input[name=${n}]:checked`)].map(i=>i.value);
+const picked=n=>[...document.querySelectorAll(`input[name=${n}]:checked`)].map(i=>i.value||picked("flowhow")[0]);   // la casilla del flujo vale su forma elegida
 function startRun(){
   const sym=picked("sym"),tests=picked("test");
   for(const [l,n,list,err,msg] of [["problem","sym",sym,"sym-err",T.err_symptom],["custom","test",tests,"test-err",T.err_custom]])
@@ -2245,6 +2452,14 @@ function viewDialog(m){
 function viewStep(m){
   let h=header(m.progress+" · "+m.title,true,true);
   h+=`<ol class="stepper" aria-label="${esc(m.progress)}">`+m.steps.map((s,i)=>`<li class="${i<m.current?"done":i===m.current?"cur":""}" title="${esc(s)}" ${i===m.current?'aria-current="step"':""}><span class="sr">${esc(s)}</span></li>`).join("")+`</ol>`;
+  if(m.save){   // la prueba crea un proyecto nuevo: antes, guardar el filamento (el plugin no puede)
+    const nm=`<b class="pname">${esc(m.save.name)}</b>`;
+    h+=`<section class="card" aria-labelledby="save-t"><h2 id="save-t" style="font-size:14px;margin:0 0 8px">${esc(T.save_title)}</h2><p class="help" style="margin-top:0">${esc(T.save_why)}</p>`;
+    h+=`<ol class="howto"><li>${esc(T.save_open)}</li><li>${esc(T.save_click)}</li><li>${esc(m.save.new?T.save_name_new:T.save_name_same).replace("{name}",nm)}</li></ol></section>`;
+    h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
+    h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button onclick="send('check_saved')">${esc(T.btn_saved)}</button></div></div><div id="confirm"></div>`;
+    return h+tools(true,true);
+  }
   h+=tip("purpose",ICON_INFO,T.purpose_title,m.purpose);
   if(m.caution)h+=`<div class="notice warn" role="note">${ICON_WARN}<span>${esc(m.caution)}</span></div>`;
   if(m.plates){
@@ -2271,8 +2486,8 @@ function viewStep(m){
     if(m.can_launch)h+=`<button class="secondary" onclick="send('launch')">${esc(T.btn_launch)}</button>`;
     h+=`</section>`+tip("how",ICON_HELP,T.how_title,m.how,m.example);
     if(m.choices){
-      h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="r-err"><legend style="font-weight:600;margin-bottom:4px">${esc(m.ask)}</legend><div class="chips">`;
-      h+=m.choices.map(c=>`<label class="chip"><input type="radio" name="r" value="${c[0]}"><span>${esc(c[1])}${m.unit?" "+esc(m.unit):""}</span></label>`).join("");
+      h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="${m.read?"r-guide ":""}r-err"><legend style="font-weight:600;margin-bottom:4px">${esc(m.ask)}</legend>${readGuide(m)}<div class="chips">`;
+      h+=m.choices.map(c=>`<label class="chip"><input type="${m.multi?"checkbox":"radio"}" name="r" value="${c[0]}"><span>${esc(c[1])}${m.unit?" "+esc(m.unit):""}</span></label>`).join("");
       h+=`</div><p class="error" id="r-err" aria-live="polite"></p></fieldset>`;
     }else{
       h+=`<div class="field"><label for="r">${esc(m.ask)}</label><input id="r" type="number" step="any" inputmode="decimal" min="${m.min}" max="${m.max}" aria-describedby="r-help r-err">`;
@@ -2282,8 +2497,10 @@ function viewStep(m){
   h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help" id="preview-f"></p><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
   h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
-  return h+aiTools()+diagBtn();
+  return h+tools(true,true);
 }
+// Cómo leer los bloques de flujo, junto a ellos; con filamento transparente, un aviso.
+const readGuide=m=>m.read?`<ul class="help read" id="r-guide">${m.read.map(l=>`<li>${esc(l)}</li>`).join("")}</ul>`+(m.read_warn?`<div class="notice warn">${ICON_WARN}<span>${esc(m.read_warn)}</span></div>`:""):"";
 // Paso de cama: la placa elegida fija el rango, la sugerencia y si se puede seguir.
 const plateOf=()=>{const c=document.querySelector('input[name=plate]:checked');return c?last.plates.find(p=>p.id===c.value):null;};
 function pickPlate(){
@@ -2297,6 +2514,7 @@ function pickPlate(){
   r.value=p.suggest;validReading(false);preview();
 }
 function extra(){
+  if(last.multi)return {picks:[...document.querySelectorAll("input[name=r]:checked")].map(i=>parseFloat(i.value))};   // el plugin deriva la lectura
   if(last.xy)return {outer_x:parseFloat($("o").value),outer_y:parseFloat($("oy").value)};
   const p=last.plates?plateOf():null;return p?{plate:p.id}:{};
 }
@@ -2346,10 +2564,10 @@ function overrides(){
   });
   return ok?o:null;
 }
-function submitReading(){
+function submitReading(doubt){
   const o=overrides();
   if(o===null){document.querySelector('#preview-v input[aria-invalid=true]').focus();return;}
-  if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:extra()});
+  if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:Object.assign(extra(),doubt?{doubt}:{})});
   else if(last.xy&&!validOuter(false))document.querySelector('#o[aria-invalid=true],#oy[aria-invalid=true]').focus();
   else (last.choices||(last.plates&&!plateOf())?document.querySelector('input[name=r],input[name=plate]'):$("r")).focus();
 }
@@ -2359,6 +2577,13 @@ function askCancel(){
   OPENER=document.activeElement;
   $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="closeConfirm()">${esc(T.btn_back)}</button><div class="end"><button class="secondary" onclick="send('reset')">${esc(T.btn_keep)}</button><button onclick="send('restore')">${esc(T.btn_restore)}</button></div></div></div>`;
   $("no").focus();
+}
+// La pasada fina contradice a la gruesa: se reenvía la lectura con la respuesta.
+function showDoubt(m){
+  OPENER=$("next");
+  const b=(k,v,c)=>`<button${c} onclick="submitReading('${k}')">${esc(T["btn_doubt_"+k].replace("{v}",v))}</button>`;
+  $("confirm").innerHTML=`<div class="confirm ask" role="alertdialog" aria-label="${esc(m.text)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(m.text)}</p><div class="doubt">${b("same",m.same,"")}${b("clear",m.clear,' class="secondary"')}${b("unsure",m.same,' class="secondary"')}</div></div>`;
+  $("confirm").querySelector("button").focus();
 }
 // Ajuste / actual en Orca / resultado de la calibración (paso que lo calibró).
 function driftTable(rows){
@@ -2398,7 +2623,7 @@ function viewSummary(m){
     if(kind==="color")COLOR0=v;
   }
   h+=`</fieldset><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button><div class="end"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><button onclick="finish()">${esc(T.btn_finish)}</button></div></div><div id="confirm"></div>`;
-  return h+aiTools();
+  return h+tools(true,false);
 }
 // Como el editor de filamento de Orca: "Pick…" si no hay color.
 let COLOR="",COLOR0="";
@@ -2432,29 +2657,37 @@ function finish(){
 }
 function viewDone(m){
   const kind=m.error?"err":m.warn?"warn":"",icon=m.error?ICON_ERR:m.warn?ICON_WARN:ICON_OK;
-  return header()+`<div class="notice ${kind}" ${kind?'role="alert"':""}>${icon}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`+(m.error?diagBtn():"");
+  return header()+`<div class="notice ${kind}" ${kind?'role="alert"':""}>${icon}<span>${esc(m.text)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`+(m.error?tools(false,true):"");
 }
 // Diagnóstico para reportar un bug: no pasa por send() (no bloquea la pantalla) y no se envía a ningún lado.
-const diagBtn=()=>`<div class="diag"><button class="secondary" onclick="orca.postMessage({action:'diagnostic'})">${esc(T.btn_diag)}</button><div id="diag"></div></div>`;
+// Herramientas (exportar, diagnóstico): una fila aparte, debajo de las acciones; su resultado va debajo de la fila.
+const diagBtn=()=>`<button class="secondary" onclick="orca.postMessage({action:'diagnostic'})">${esc(T.btn_diag)}</button>`;
+const tools=(ai,diag)=>`<div class="tools"><div class="tools-row">${ai?aiBtn():""}${diag?diagBtn():""}</div>${ai?'<div id="ai" class="diag"></div>':""}${diag?'<div id="diag" class="diag"></div>':""}</div>`;
 // Exportar para pedir consejo a una IA: como el diagnóstico, no bloquea la pantalla y solo se copia.
-const aiBtn=(a="")=>`<button class="secondary" onclick="orca.postMessage({action:'ai_report'${a}})">${esc(T.btn_ai)}</button>`;
-const aiTools=()=>`<div class="diag">${aiBtn()}<div id="ai"></div></div>`;
+const aiBtn=(a="",of="")=>`<button class="secondary"${of?` aria-describedby="${of}"`:""} onclick="aiAt(this);orca.postMessage({action:'ai_report'${a}})">${esc(T.btn_ai)}</button>`;
+// El resultado va justo debajo del botón pulsado: en el historial largo, al final quedaba fuera de la vista.
+function aiAt(b){const box=$("ai");if(box){box.innerHTML="";b.parentNode.after(box);}}
+// El webview de Orca puede no tener portapapeles: `manual` muestra el texto para copiarlo a mano.
+const clip=(t,ok,manual)=>{try{navigator.clipboard.writeText(t).then(ok,manual);}catch(e){manual();}};
+// Se copia directo; solo si no se puede aparece el texto editable, con las notas y el botón Copiar.
 function showAi(t){
   const box=$("ai");if(!box)return;
-  box.innerHTML=`<label for="ai-t" class="help">${esc(T.ai_edit)}</label><textarea id="ai-t" rows="12">${esc(t)}</textarea><label for="ai-n" class="help">${esc(T.ai_notes)}</label><textarea id="ai-n" rows="3"></textarea><button class="secondary" onclick="copyAi()">${esc(T.btn_copy)}</button><p class="help" id="ai-s" role="status"></p>`;
-  $("ai-t").focus();
+  clip(t,()=>{box.innerHTML=`<p class="help">${esc(T.ai_copied)}</p>`;box.scrollIntoView({block:"nearest"});announce(T.ai_copied);},()=>{
+    box.innerHTML=`<label for="ai-t" class="help">${esc(T.ai_edit)}</label><textarea id="ai-t" rows="12">${esc(t)}</textarea><label for="ai-n" class="help">${esc(T.ai_notes)}</label><textarea id="ai-n" rows="3"></textarea><button class="secondary" onclick="copyAi()">${esc(T.btn_copy)}</button><p class="help" id="ai-s" role="status"></p>`;
+    $("ai-t").focus();
+  });
 }
 function copyAi(){
   const n=$("ai-n").value.trim(),t=$("ai-t").value+(n?`\n## ${T.ai_notes}\n\n${n}\n`:""),st=$("ai-s");
-  const ok=()=>{st.textContent=T.ai_copied;};
+  const ok=()=>{st.textContent=T.ai_copied;};   // #ai-s ya es role=status
   const manual=()=>{st.textContent=T.diag_manual;$("ai-n").value="";const a=$("ai-t");a.value=t;a.focus();a.select();};   // las notas pasan al texto
-  try{navigator.clipboard.writeText(t).then(ok,manual);}catch(e){manual();}
+  clip(t,ok,manual);
 }
 function showDiag(t){
   const box=$("diag");if(!box)return;
-  const ok=()=>{box.innerHTML=`<p class="help" role="status">${esc(T.diag_copied)}</p>`;};
+  const ok=()=>{box.innerHTML=`<p class="help">${esc(T.diag_copied)}</p>`;announce(T.diag_copied);};
   const manual=()=>{box.innerHTML=`<label for="diag-t" class="help">${esc(T.diag_manual)}</label><textarea id="diag-t" readonly rows="8">${esc(t)}</textarea>`;const a=$("diag-t");a.focus();a.select();};
-  try{navigator.clipboard.writeText(t).then(ok,manual);}catch(e){manual();}   // el webview de Orca puede no tener portapapeles
+  clip(t,ok,manual);
 }
 const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone,drift:viewDrift};
 function render(m){
@@ -2476,6 +2709,7 @@ function render(m){
     p.querySelectorAll("input").forEach(i=>i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();}));
     return;
   }
+  if(m.screen==="doubt"){busy=false;document.querySelectorAll("button").forEach(b=>b.disabled=false);showDoubt(m);return;}   // sin repintar: los bloques marcados siguen
   busy=false;last=m;
   $("app").innerHTML=(VIEWS[m.screen]||(()=>""))(m);
   if(m.screen!=="done"&&m.notice)(document.querySelector(".stepper")||document.querySelector(".sub")||document.querySelector("h1")).insertAdjacentHTML("afterend",notice(m));
@@ -2769,15 +3003,31 @@ if orca is not None:
             vendor = next((v for v, names in cat.items() if current in names), next(iter(cat), ""))
             return cat, vendor, current
 
-        def _apply(self, slot, values, tr):
+        def _apply(self, slot, values, tr, raw=None):
+            """`raw`: valores ya serializados (p. ej. los que deshacen una prueba); mandan sobre `values`."""
             preset, i = self._variant(slot, tr)
             # Serializar todo antes de abrir la transacción: un error no deja nada a medias.
             values = {k: variant_set(preset.config_value(k), i, v) if k in KEYS else orca_value(k, v)
-                      for k, v in values.items()}
+                      for k, v in values.items() if k not in (raw or {})}
+            values.update(raw or {})
             tx = orca.host.preset.filament.begin_update(slot, "")
             for key, value in values.items():
                 tx.set(key, value)
             tx.commit()
+
+        def _write(self, s, values, tr, raw=None):
+            """Escribe en el filamento de la sesión: queda sin guardar hasta que el usuario lo guarde."""
+            self._apply(s.slot, values, tr, raw)
+            s.unsaved = True
+
+        def _filament(self, s):
+            return orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
+
+        def _save_hint(self, s, tr):
+            """Cómo guardar: un preset de sistema no se sobrescribe, Orca pide un nombre nuevo (propone «… - Copy»)."""
+            preset = self._filament(s)
+            new = bool(preset.is_system)
+            return {"name": profile_name(s, tr) if new else preset.name, "new": new}
 
         # -- pantallas -------------------------------------------------------
         def _show_step(self, s, tr, notice=None, error=False):
@@ -2798,6 +3048,8 @@ if orca is not None:
                 return
             view = step_view(s, tr, self._step_ctx(s))
             view.update(can_launch=_tools() is not None and s.step not in NO_TEST, notice=notice, error=error)
+            if s.unsaved and s.step not in NO_TEST:     # la prueba crea un proyecto nuevo: antes, guardar
+                view["save"] = self._save_hint(s, tr)
             self._post(view)
 
         def _show_start(self, tr, notice=None):
@@ -2811,14 +3063,15 @@ if orca is not None:
                        for h in self._history()]
             self._post({"screen": "start", "catalog": cat, "vendor": vendor, "filament": current,
                         "symptoms": [[k, tr[f"sym_{k}"]] for k in SYMPTOMS], "history": history,
-                        "tests": [[k, tr["custom_flow" if k == "flow" else f"name_{k}"]] for k in CUSTOM],
+                        "tests": [[k, tr.get(f"custom_{k}") or tr[f"name_{k}"]] for k in CUSTOM],
+                        "exclusive": list(CUSTOM_EXCLUSIVE), "flow_label": tr["name_flow_yolo"],
                         "notice": notice, "error": False})
 
         # Qué sesión exige cada acción: None = ninguna, "any" = alguna,
         # "active" = sin terminar, "done" = terminada. Lo demás -> pantalla de inicio.
         NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
                  "resume": "any", "back": "any", "restore": "any",
-                 "preview": "active", "launch": "active", "reading": "active", "finish": "done", "use_calibrated": "done",
+                 "preview": "active", "launch": "active", "reading": "active", "check_saved": "active", "finish": "done", "use_calibrated": "done",
                  "dock": None, "panel_closed": None, "catalog": None, "diagnostic": None,
                  "ai_report": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
@@ -2850,15 +3103,18 @@ if orca is not None:
         def _do_ai_report(self, msg, s, tr):
             if "history" in msg:
                 data = self._history()[int(msg["history"])]
+                # Solo si ese filamento es el activo: el perfil de otro no dice nada de esta calibración.
+                same = orca.host.preset_bundle().current_filament_preset_names()[0] == data.get("filament")
+                live = self._live_slot(1, tr) if same else None
             elif s is not None:
-                data = asdict(s)
+                data, live = asdict(s), self._live_slot(s.slot, tr)
             else:
                 self._show_start(tr)
                 return
             # ponytail: el equipo es la impresora activa, también para el historial; guardarlo si se usa con otra.
             printer = orca.host.preset_bundle().current_printer_preset()
             cfg = {k: printer.config_value(k) for k in AI_PRINTER_KEYS}
-            text = ai_report(self._info or {}, (printer.name, cfg), data, tr)
+            text = ai_report(self._info or {}, (printer.name, cfg), data, tr, live)
             self._post_to(msg.get("view", "tab"), {"screen": "ai_report", "text": text})
 
         def _do_diagnostic(self, msg, s, tr):
@@ -2905,7 +3161,10 @@ if orca is not None:
             # begin_update con nombre selecciona ese filamento en el slot 1 (flujo normal de la UI).
             orca.host.preset.filament.begin_update(1, msg["filament"])
             name, base, bowden, kind = self._read_filament(tr)
-            s = Session(filament=name, slot=1, level=level, bowden=bowden, base=base, kind=kind, steps=steps)
+            preset, _ = self._variant(1, tr)
+            s = Session(filament=name, slot=1, level=level, bowden=bowden, base=base, kind=kind, steps=steps,
+                        snapshot={k: preset.config_value(k) for k in TEST_TOUCHED},
+                        unsaved=bool(preset.is_dirty))
             self._save(s)
             self._show_step(s, tr, tr["filament_kind"].format(kind=f"{name} → {kind}"))
 
@@ -2915,7 +3174,7 @@ if orca is not None:
         def _do_back(self, msg, s, tr):
             values = s.back()
             if values:
-                self._apply(s.slot, values, tr)
+                self._write(s, values, tr)
             self._save(s)
             self._show_step(s, tr)
 
@@ -2923,9 +3182,10 @@ if orca is not None:
             # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos. `seq`: la página descarta respuestas viejas.
             seq = {"seq": msg["seq"]} if "seq" in msg else {}
             try:
-                value, extra = float(msg.get("value")), self._step_extra(s, msg)
+                extra = self._step_extra(s, msg)
+                value = reading_of(s.step, msg.get("value"), extra, s.params())
                 entry = s.entry(value, None, extra)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError):     # None (bloques separados) también cae aquí
                 self._post({"screen": "preview", "fields": [], **seq})
                 return
             limit = reading_limit(s.step, value, {**s.params(), **extra}, s.current())
@@ -2941,9 +3201,9 @@ if orca is not None:
             ok = self._auto_launch(s)
             self._show_step(s, tr, tr["auto_ready"] if ok else tr["auto_failed"], not ok)
 
-        def _live(self, s, tr):
+        def _live_slot(self, slot, tr):
             """Lo que el perfil tiene ahora, con la misma columna de variante que escribe _apply."""
-            preset, i = self._variant(s.slot, tr)
+            preset, i = self._variant(slot, tr)
             return filament_base(preset, i, orca.host.preset_bundle().current_printer_preset())
 
         def _drift_rows(self, s, rows, tr):
@@ -2952,15 +3212,16 @@ if orca is not None:
             return [[tr.get(f"k_{k}", k), "-" if cur is None else show_value(k, cur, tr), show_value(k, v, tr), step_name(k)]
                     for k, v, cur in rows]
 
-        def _drifted(self, msg, s, tr):
-            """Orca pudo descartar lo aplicado al crear una prueba. True si hay que esperar la elección del usuario."""
+        def _drifted(self, msg, s, tr, skip=()):
+            """Orca pudo descartar lo aplicado al crear una prueba. True si hay que esperar la elección del usuario.
+            `skip`: claves que la prueba del paso escribe ella misma (TEST_WRITES): no son un descarte."""
             # Todas las claves, no solo las que escribió la sesión: un cambio hecho en Orca también cambia la prueba.
-            rows = drift({k: v for k, v in s.current().items() if k in KEYS}, self._live(s, tr))
+            rows = drift({k: v for k, v in s.current().items() if k in KEYS and k not in skip}, self._live_slot(s.slot, tr))
             if not rows:
                 return False
             choice = msg.get("drift")
             if choice == "session":
-                self._apply(s.slot, {k: v for k, v, _ in rows}, tr)
+                self._write(s, {k: v for k, v, _ in rows}, tr)
             elif choice == "current":   # no se escribe nada; los resultados siguen en s.calibrated
                 self._keep_current(s, msg, rows)
             else:
@@ -2981,20 +3242,40 @@ if orca is not None:
                 else:
                     target[k] = cur
 
+        def _do_check_saved(self, msg, s, tr):
+            """El usuario dice que guardó el filamento: se comprueba antes de mostrar la siguiente prueba."""
+            lost = drift({k: v for k, v in s.current().items() if k in KEYS}, self._live_slot(s.slot, tr))
+            if lost:            # pulsó Discard o cambió de filamento: se vuelve a aplicar y a pedir
+                self._write(s, {k: v for k, v, _ in lost}, tr)
+                notice = "save_lost"
+            elif self._filament(s).is_dirty:
+                notice = "save_not_yet"
+            else:
+                s.unsaved, notice = False, "save_ok"
+            self._save(s)
+            self._show_step(s, tr, tr[notice], notice != "save_ok")
+
         def _do_use_calibrated(self, msg, s, tr):
             values = unused_calibrated(s)
             if values:
-                self._apply(s.slot, values, tr)
+                self._write(s, values, tr)
                 s.values.update(values)
                 self._save(s)
             self._show_step(s, tr)
 
         def _do_reading(self, msg, s, tr):
-            if self._drifted(msg, s, tr):
+            if self._drifted(msg, s, tr, TEST_WRITES.get(s.step, ())):
                 return
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
             step, extra = s.step, self._step_extra(s, msg)
-            result = s.record(float(msg.get("value")), msg.get("overrides"), extra)
+            reading = reading_of(step, msg.get("value"), extra, s.params())
+            if reading is None:
+                self._show_step(s, tr, tr["err_gap"], True)
+                return
+            if step == "flow_pass2" and "doubt" not in extra and pass2_doubt(s.readings, reading):
+                self._ask_doubt(s, reading, tr)
+                return
+            result = s.record(reading, msg.get("overrides"), extra)
             if step == "bed":
                 self._save_prefs(last_plate=extra["plate"])
             if not result:              # paso de guía: no hay nada que escribir ni que avisar
@@ -3002,10 +3283,20 @@ if orca is not None:
                 self._show_step(s, tr)
                 return
             # Aplicar ya: la siguiente prueba debe usar el valor nuevo (p. ej. temperatura antes de MVS).
-            self._apply(s.slot, result, tr)
+            # De paso se deshace lo que la prueba puso en el filamento, para no guardarlo con lo calibrado.
+            _, i = self._variant(s.slot, tr)
+            self._write(s, result, tr, test_cleanup(step, s.snapshot, s.values, i))
             self._save(s)
+            unsure = " " + tr["doubt_yolo"] if extra.get("doubt") == "unsure" else ""
             self._show_step(s, tr, tr["applied"].format(
-                step=tr[f"name_{step}"], values=describe(result, tr)))
+                step=tr[f"name_{step}"], values=describe(result, tr)) + unsure)
+
+        def _ask_doubt(self, s, reading, tr):
+            """La fina contradice a la gruesa: ¿se veían casi iguales? La página reenvía la lectura con la respuesta."""
+            cur, p = s.current(), s.params()
+            flow = lambda r: compute(s.step, r, cur, p)["filament_flow_ratio"]
+            self._post({"screen": "doubt", "text": tr["doubt_q"].format(base=fmt(_flow(cur)), value=flow(reading)),
+                        "same": flow(reading / 2), "clear": flow(reading)})
 
         def _do_finish(self, msg, s, tr):
             if self._drifted(msg, s, tr):
@@ -3020,8 +3311,10 @@ if orca is not None:
 
         def _do_restore(self, msg, s, tr):
             values, missing = restore_values(s), [tr.get(f"k_{k}", k) for k in unrestorable(s)]
-            if values:
-                self._apply(s.slot, values, tr)
+            live = self._filament(s)                                       # lo que pudo dejar una prueba sin leer
+            raw = {k: v for k, v in s.snapshot.items() if v is not None and live.config_value(k) != v}
+            if values or raw:
+                self._apply(s.slot, values, tr, raw)
             self._clear()
             notice = [tr["restored"].format(values=describe(values, tr))] if values else []
             if missing:
