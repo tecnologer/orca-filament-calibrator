@@ -45,7 +45,7 @@ jobs:
             git log --no-merges --pretty='- %s (%h)' "${prev:+$prev..}$GITHUB_REF_NAME" > notes.md
           fi
           if [ -n "$prev" ]; then
-            printf '\n**Full changelog:** %s/%s/compare/%s...%s\n' \
+            printf '\nFull changelog: %s/%s/compare/%s...%s\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$prev" "$GITHUB_REF_NAME" >> notes.md
           fi
           cat notes.md

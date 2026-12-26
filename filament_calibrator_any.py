@@ -5,7 +5,7 @@
 # name = "Filament Calibrator"
 # description = "Guided per-filament calibration wizard for OrcaSlicer."
 # author = "tecnologer"
-# version = "0.2.4"
+# version = "0.2.5"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 tecnologer
@@ -13,7 +13,22 @@
 
 El núcleo (pruebas, fórmulas, sesión, textos) no depende de `orca`, para poder
 probarlo con `python test_filament_calibrator.py` fuera de Orca.
+
+Glosario:
+- paso (step): una prueba del wizard ("temp", "mvs", "pa", "flow_yolo", "flow_pass1", "flow_pass2",
+  "retraction", "shrink", "xy", "bed"). Nivel: la lista de pasos que se corre (rápido, estándar...).
+- lectura (reading): lo que el usuario lee en la pieza: un bloque, una altura, una medida.
+- base: los valores del filamento al empezar la sesión; `current()` = base + lo que la sesión aplicó.
+- entrada (entry): el registro completo de una lectura (parámetros, valores de antes, cálculo, lo
+  guardado, ediciones). `undo` es el estado de la sesión antes de ella, para Atrás.
+- calculado (computed) / guardado (saved): lo que da la fórmula / lo que se escribe tras las ediciones.
+- descarte (drift): Orca ya no tiene lo que la sesión aplicó, o algo cambió fuera del wizard.
+- variante: columna de un ajuste por tipo de extrusor ("220,225"); se toca solo la activa.
+  flow0: el flujo de la columna 0, con el que Orca genera YOLO y MVS.
+- guía (guide): un paso que solo muestra valores para el perfil de proceso (xy); no escribe nada.
+- límites (LIMITS): los rangos que Orca admite para cada ajuste; aviso (limit_*): una lectura dudosa.
 """
+import copy
 import json
 import math
 import os
@@ -22,6 +37,7 @@ import re
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from datetime import date
 from pathlib import Path
 
@@ -112,8 +128,19 @@ HISTORY_MAX = 30  # calibraciones guardadas en el historial
 DEFAULT_CONFIG = {"show_tips": True}  # consejos abiertos por defecto; se cambia desde el wizard
 RETR_BASE = 0.4  # GCode.cpp: length = start + floor(max(0, z - 0.4)) * step
 MVS_MARGIN = 0.85  # 15 % de margen sobre el máximo medido (wiki: 10-20 %)
-# ponytail: umbral propio, sin fuente publicada; ajustar con experiencia real.
-PA_RECHECK_FLOW_DELTA = 0.03
+# ponytail: umbral propio, sin fuente publicada; ajustar con experiencia real. En milésimas enteras,
+# para que 0.91 -> 0.94 cuente igual que 0.98 -> 1.01 (en binario no dan lo mismo).
+PA_RECHECK_MILLI = 30
+
+
+def dec(x):
+    """Número como decimal exacto de lo que se escribió ("0.98" es 0.98, no 0.97999...)."""
+    return x if isinstance(x, Decimal) else Decimal(str(x))
+
+
+def dround(x, n):
+    """Redondeo decimal a n cifras, mitad hacia arriba: el único redondeo de los cálculos (auditoría B1)."""
+    return float(dec(x).quantize(Decimal(1).scaleb(-n), ROUND_HALF_UP))
 
 
 def fmt(x):
@@ -212,7 +239,8 @@ def filament_kind(ftype, name=""):
 
 def _custom_temp_range(cur):
     """Material sin rango conocido: desde la temperatura actual + 20, redondeada a 5, 40 °C de torre."""
-    start = min(350, 5 * math.ceil((first_float(cur.get("nozzle_temperature"), 210) + 20) / 5))
+    current = first_float(cur.get("nozzle_temperature"), 0) or 210      # 0 explícito: como sin dato
+    start = min(350, 5 * math.ceil((current + 20) / 5))
     return start, start - 40
 
 
@@ -289,12 +317,12 @@ def _bed_range(p):
 
 READING_RANGES = {
     "temp": lambda p: (p["end"], p["start"]),
-    "mvs": lambda p: (0, (p["end"] - p["start"]) / p["step"]),     # altura en mm donde falla
+    "mvs": lambda p: (0, (p["end"] - p["start"] + 1) / p["step"]),  # altura donde falla; Orca corta ahí (Plater.cpp 17779)
     "pa": lambda p: (p["start"], p["end"]),
-    "retraction": lambda p: tower_range(retraction_tower(p)),      # altura en mm sobre la torre
+    "retraction": lambda p: tower_range(tower_from_params(p)),      # altura en mm sobre la torre
     "flow_yolo": lambda p: (-0.05, 0.05),
     "flow_pass1": lambda p: (-20, 20),
-    "flow_pass2": lambda p: (-9, 0),
+    "flow_pass2": lambda p: PASS2_RANGE,
     "shrink": lambda p: SHRINK_RATIO,
     "xy": lambda p: XY_HOLE_RANGE,                                   # diámetro medido del agujero
     "bed": _bed_range,
@@ -308,16 +336,23 @@ def reading_range(step, p):
 def plate_range(current, floor):
     """Temperaturas de cama válidas: hasta BED_DROP_MAX menos que la actual, sin bajar del mínimo.
     Una placa en 0 (el filamento no la admite) queda con un rango vacío: (mínimo, 0)."""
-    return (max(floor, current - BED_DROP_MAX), current)
+    return (max(min(floor, current), current - BED_DROP_MAX), current)   # ya en el mínimo: solo dejarla igual
+
+
+def check_in(value, bounds):
+    """ValueError si una medida queda fuera de su rango [mín, máx]."""
+    lo, hi = bounds
+    if not lo <= value <= hi:
+        raise ValueError(f"{fmt(value)} fuera de rango [{lo}, {hi}]")
 
 
 def xy_compensation(outer, hole, cur_contour=0, cur_hole=0):
     """Medidas de la pieza de prueba -> (contorno, agujero) para el perfil de proceso, en mm.
     Orca desplaza el borde de cada lado (PrintObjectSlice.cpp _shrink_contour_holes): el diámetro cambia el doble."""
-    for value, (lo, hi) in ((outer, XY_OUTER_RANGE), (hole, XY_HOLE_RANGE)):
-        if not lo <= value <= hi:
-            raise ValueError(f"{fmt(value)} fuera de rango [{lo}, {hi}]")
-    return (round(cur_contour + (XY_OUTER - outer) / 2, 2) + 0.0, round(cur_hole + (XY_HOLE - hole) / 2, 2) + 0.0)
+    check_in(outer, XY_OUTER_RANGE)
+    check_in(hole, XY_HOLE_RANGE)
+    return (dround(dec(cur_contour) + (XY_OUTER - dec(outer)) / 2, 2) + 0.0,
+            dround(dec(cur_hole) + (XY_HOLE - dec(hole)) / 2, 2) + 0.0)
 
 
 def default_plate(curr_bed_type, last):
@@ -341,33 +376,6 @@ def tower_from_params(p):
     return (*sections, (round(RETR_BASE + len(lengths), 4), lengths[-1]))
 
 
-TOWER_LINE = re.compile(r"; Calib_Retraction_tower: Z_HEIGHT: ([\d.]+), length:([\d.]+)")
-
-
-def tower_from_gcode(lines):
-    """La torre que Orca imprimió: lee su comentario por capa (GCode.cpp Calib_Retraction_tower).
-    Sin comentarios -> ()."""
-    layers = [(float(m[1]), float(m[2])) for m in map(TOWER_LINE.match, lines) if m]
-    if not layers:
-        return ()
-    sections = [(0, layers[0][1])]          # la primera longitud vale desde la cama
-    for z, length in layers:
-        if length != sections[-1][1]:
-            sections.append((z, length))
-    top = max(z for z, _ in layers)
-    return tuple(sections) if top == sections[-1][0] else (*sections, (top, sections[-1][1]))
-
-
-def retraction_tower(p):
-    """La torre leída del G-code si la hay; si no, la que dicen los parámetros."""
-    return p.get("tower") or tower_from_params(p)
-
-
-def tower_mismatch(tower, p):
-    """¿La torre impresa difiere de la esperada? Se ignora la cima: Orca no recorta en end."""
-    return any(length_at(tower, z) != length for z, length in tower_from_params(p)[:-1])
-
-
 def tower_range(tower):
     return (0, tower[-1][0])
 
@@ -377,14 +385,42 @@ def length_at(tower, z):
     return next(length for start, length in reversed(tower) if start <= z)
 
 
-def reading_limit(step, reading, p):
-    """Clave I18N del aviso si la lectura cae en el extremo del rango; None si no."""
-    if step == "retraction":  # toda la torre tiene hilos: la longitud máxima no los quitó
-        tower = retraction_tower(p)
-        return "limit_retraction" if length_at(tower, reading) == tower[-1][1] else None
-    if step == "mvs":         # no falló dentro del rango
-        return "limit_mvs" if reading >= reading_range(step, p)[1] else None
-    return None
+RETR_EDGE = 0.05   # mm: una medida tan cerca de un cambio de sección puede ser de cualquiera de las dos
+
+
+def _limit_shrink(reading, p, cur):
+    """El cálculo se salió de 50-150 % y se limitó: queda error residual."""
+    lo, hi = LIMITS["filament_shrink"]
+    return None if lo <= _shrink_raw(reading, cur) <= hi else "limit_shrink"
+
+
+def _limit_retraction(reading, p, cur):
+    tower = tower_from_params(p)
+    if length_at(tower, reading) == tower[-1][1]:       # hilos hasta la cima: la longitud máxima no los quitó
+        return "limit_retraction"
+    near = any(abs(dec(reading) - dec(z)) <= dec(RETR_EDGE) for z, _ in tower[1:-1])
+    return "limit_retraction_edge" if near else None
+
+
+def _limit_mvs(reading, p, cur):
+    if reading <= 0:                                    # falló desde la base: el inicio ya era demasiado
+        return "limit_mvs_low"
+    return "limit_mvs" if reading >= reading_range("mvs", p)[1] else None   # no falló: solo una cota inferior
+
+
+def _limit_xy(reading, p, cur):
+    if "outer_x" not in p:
+        return None
+    return "limit_xy_axes" if abs(dec(p["outer_x"]) - dec(p["outer_y"])) > dec(XY_AXES_TOLERANCE) else None
+
+
+LIMIT_CHECKS = {"shrink": _limit_shrink, "retraction": _limit_retraction, "mvs": _limit_mvs, "xy": _limit_xy}
+
+
+def reading_limit(step, reading, p, cur=None):
+    """Clave I18N del aviso sobre esta lectura (extremo del rango, frontera, saturación); None si no hay."""
+    check = LIMIT_CHECKS.get(step)
+    return check(reading, p, cur or {}) if check else None
 
 
 EXAMPLE_KEYS = {"retraction": "filament_retraction_length", "mvs": "filament_max_volumetric_speed"}
@@ -410,7 +446,7 @@ def reading_choices(step, p):
     if step == "flow_pass1":
         return _frange(-20, 20, 5)
     if step == "flow_pass2":
-        return _frange(-9, 0, 1)
+        return _frange(*PASS2_RANGE, 1)
     return None  # mvs y retracción: altura medida
 
 
@@ -456,7 +492,7 @@ def dialog_spec(step, p, bowden, kind):
 
 def _retraction(reading, cur, p):
     """Longitud de la torre + la velocidad actual para editar (nil: la de la impresora)."""
-    out = {"filament_retraction_length": fmt(round(length_at(retraction_tower(p), reading), 2))}
+    out = {"filament_retraction_length": fmt(dround(length_at(tower_from_params(p), reading), 2))}
     speed = cur.get("filament_retraction_speed")
     speed = cur.get("retraction_speed") if speed in (None, "", "nil") else speed
     if speed not in (None, ""):
@@ -464,47 +500,173 @@ def _retraction(reading, cur, p):
     return out
 
 
+def keep_offset(chosen, main, initial):
+    """Primera capa nueva = elegida + (primera capa actual - demás capas actuales): conserva la diferencia."""
+    return chosen + (initial - main)
+
+
 def _temp_values(reading, cur, p):
-    t = str(int(round(reading)))
-    return {"nozzle_temperature": t, "nozzle_temperature_initial_layer": t}
+    """La torre mide las capas de arriba; la primera conserva la diferencia que el perfil ya tenía."""
+    t = int(round(reading))
+    main = first_float(cur.get("nozzle_temperature"), None)
+    initial = first_float(cur.get("nozzle_temperature_initial_layer"), None)
+    i = t if main is None or initial is None else keep_offset(t, main, initial)
+    return {"nozzle_temperature": str(t), "nozzle_temperature_initial_layer": str(int(round(i)))}
 
 
 def _flow(cur):
     return first_float(cur.get("filament_flow_ratio"), 1.0)
 
 
+XY_AXES_TOLERANCE = 0.1   # mm: más diferencia entre X e Y y un solo desplazamiento no corrige los dos ejes
+
+
+def xy_outer(p):
+    """Ancho exterior: el promedio de X e Y si se midieron los dos (cada uno debe estar en rango)."""
+    if "outer_x" not in p:
+        return p.get("outer", XY_OUTER)
+    x, y = p["outer_x"], p["outer_y"]
+    check_in(x, XY_OUTER_RANGE)
+    check_in(y, XY_OUTER_RANGE)
+    return float((dec(x) + dec(y)) / 2)
+
+
 def _xy_values(reading, cur, p):
-    contour, hole = xy_compensation(p.get("outer", XY_OUTER), reading, p.get("cur_contour", 0), p.get("cur_hole", 0))
+    contour, hole = xy_compensation(xy_outer(p), reading, p.get("cur_contour", 0), p.get("cur_hole", 0))
     return {"xy_contour_compensation": fmt(contour), "xy_hole_compensation": fmt(hole)}
 
 
 def _bed_values(reading, cur, p):
-    """La capa inicial baja lo mismo: conserva su diferencia con las demás."""
+    """La capa inicial baja lo mismo (conserva su diferencia con las demás), sin pasar del mínimo del material.
+    Una capa inicial en 0 (Orca: placa no admitida) se queda en 0: ya está bajo el mínimo y bajar no la mueve."""
     if p.get("plate") not in PLATES:
         raise ValueError("plate missing")      # la página no deja seguir sin elegir
-    temp, initial = PLATES[p["plate"]][:2]
-    drop = p["plates"][p["plate"]] - reading
-    return {temp: str(int(round(reading))),
-            initial: str(int(round(first_float(cur.get(initial), reading + drop) - drop)))}
+    temp_key, initial_key = PLATES[p["plate"]][:2]
+    t, initial = int(round(reading)), first_float(cur.get(initial_key), None)
+    i = t if initial is None else max(min(p["floor"], initial), keep_offset(t, p["plates"][p["plate"]], initial))
+    return {temp_key: str(t), initial_key: str(int(round(i)))}
+
+
+def _shrink_raw(reading, cur):
+    return dec(first_float(cur.get("filament_shrink"), 100)) * dec(reading) / 100
 
 
 def _shrink_values(reading, cur, p):
     """Orca escala la pieza por 1/contracción: la nueva absorbe el error medido."""
-    lo, hi = BASIC["filament_shrink"][2:]
-    shrink = first_float(cur.get("filament_shrink"), 100) * reading / 100
-    return {"filament_shrink": fmt(round(min(hi, max(lo, shrink)), 2))}
+    lo, hi = LIMITS["filament_shrink"]
+    return {"filament_shrink": fmt(dround(min(hi, max(lo, _shrink_raw(reading, cur))), 2))}
+
+
+# Orca genera YOLO y MVS con la columna 0 del flujo (Plater.cpp 17279 y 17788, v2.5.4): flow0. Al laminar
+# se usa la columna de la variante activa (cur). Con una sola variante son iguales.
+FLOW0_STEPS = {"flow_yolo", "mvs"}
+
+
+def _flow0_ratio(cur, p):
+    """Flujo activo / flujo con el que Orca generó la prueba."""
+    return dec(_flow(cur)) / dec(p.get("flow0", _flow(cur)))
+
+
+def _flow_yolo(reading, cur, p):
+    """Cada bloque imprime con print_flow_ratio = (flow0 + modificador) / flow0 sobre el flujo activo:
+    flujo * (flow0 + d) / flow0 = flujo + d * flujo / flow0."""
+    return {"filament_flow_ratio": fmt(dround(dec(_flow(cur)) + dec(reading) * _flow0_ratio(cur, p), 3))}
+
+
+def _mvs_values(reading, cur, p):
+    return {"filament_max_volumetric_speed":
+            fmt(dround((dec(p["start"]) + dec(reading) * dec(p["step"])) * _flow0_ratio(cur, p) * dec(MVS_MARGIN), 1))}
 
 
 def _flow_pass(reading, cur, p):  # multiplicativa
-    return {"filament_flow_ratio": fmt(round(_flow(cur) * (100 + reading) / 100, 3))}
+    return {"filament_flow_ratio": fmt(dround(dec(_flow(cur)) * (100 + dec(reading)) / 100, 3))}
+
+
+# Claves que un paso lee además de las que escribe: se guardan en la lectura para explicar el cálculo.
+STEP_READS = {"mvs": ("filament_flow_ratio",)}
+
+
+def _n(x):
+    return fmt(float(x))
+
+
+def _signed(x):
+    return f"+ {_n(x)}" if x >= 0 else f"− {_n(-x)}"
+
+
+def _ratio_text(e):
+    """' × flujo / flow0' si la prueba se generó con otra columna de flujo; '' si no."""
+    flow, flow0 = _flow(e["before"]), e["extra"].get("flow0")
+    return "" if flow0 in (None, flow) else f" × {_n(flow)} / {_n(flow0)}"
+
+
+def _offset_text(e, tr, main, initial, key):
+    out = e["saved"][key]
+    return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) = {out} °C"
+
+
+def _formula_temp(e, tr):
+    b = e["before"]
+    return _offset_text(e, tr, b["nozzle_temperature"], b["nozzle_temperature_initial_layer"], "nozzle_temperature_initial_layer")
+
+
+def _formula_bed(e, tr):
+    key = PLATES[e["extra"]["plate"]][1]
+    return _offset_text(e, tr, e["params"]["plates"][e["extra"]["plate"]], e["before"][key], key)
+
+
+def _formula_xy(e, tr):
+    x, out = e["extra"], e["saved"]
+    return (f"{_n(x.get('cur_contour', 0))} + ({XY_OUTER} − {_n(xy_outer(x))}) / 2 = {out['xy_contour_compensation']} mm · "
+            f"{_n(x.get('cur_hole', 0))} + ({XY_HOLE} − {_n(e['reading'])}) / 2 = {out['xy_hole_compensation']} mm")
+
+
+def _formula_pass(e, tr):
+    return f"{_n(_flow(e['before']))} × (100 {_signed(e['reading'])}) / 100 = {e['saved']['filament_flow_ratio']}"
+
+
+FORMULAS = {
+    "flow_yolo": lambda e, tr: f"{_n(_flow(e['before']))} + {_n(e['reading'])}{_ratio_text(e)} = {e['saved']['filament_flow_ratio']}",
+    "flow_pass1": _formula_pass,
+    "flow_pass2": _formula_pass,
+    "mvs": lambda e, tr: (f"({_n(e['params']['start'])} + {_n(e['reading'])} × {_n(e['params']['step'])}){_ratio_text(e)}"
+                          f" × {_n(MVS_MARGIN)} = {e['saved']['filament_max_volumetric_speed']} mm³/s"),
+    "retraction": lambda e, tr: (f"{_n(e['params']['start'])} + floor({_n(e['reading'])} − {_n(RETR_BASE)}) × {_n(e['params']['step'])}"
+                                 f" = {e['saved']['filament_retraction_length']} mm"),
+    "shrink": lambda e, tr: (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {_n(e['reading'])} / 100"
+                             f" = {e['saved']['filament_shrink']} %"),
+    "temp": _formula_temp,
+    "bed": _formula_bed,
+    "xy": _formula_xy,
+}
+
+
+def formula_text(entry, tr):
+    """La fórmula del paso con los números de la lectura; '' si el paso no tiene o la lectura es de 0.2.4."""
+    fn = FORMULAS.get(entry["step"])
+    try:
+        return fn(entry, tr) if fn else ""
+    except (KeyError, TypeError):
+        return ""
+
+
+PASS2_RANGE = (-9, 0)    # lo que cubre la placa fina, en %
+
+
+def pass2_hint(entry, tr):
+    """Tras la pasada gruesa: qué flujos probará la fina con este resultado (auditoría 5.6)."""
+    if entry["step"] != "flow_pass1":
+        return ""
+    flow = dec(entry["computed"]["filament_flow_ratio"])
+    lo, hi = (fmt(dround(flow * (100 + x) / 100, 3)) for x in PASS2_RANGE)
+    return tr["pass2_range"].format(lo=lo, hi=hi)
 
 
 COMPUTE = {
     "temp": _temp_values,
-    "mvs": lambda reading, cur, p: {
-        "filament_max_volumetric_speed": fmt(round((p["start"] + reading * p["step"]) * MVS_MARGIN, 1))},
-    "pa": lambda reading, cur, p: {"enable_pressure_advance": "1", "pressure_advance": fmt(round(reading, 4))},
-    "flow_yolo": lambda reading, cur, p: {"filament_flow_ratio": fmt(round(_flow(cur) + reading, 3))},  # aditiva
+    "mvs": _mvs_values,
+    "pa": lambda reading, cur, p: {"enable_pressure_advance": "1", "pressure_advance": fmt(dround(reading, 4))},
+    "flow_yolo": _flow_yolo,
     "flow_pass1": _flow_pass,
     "flow_pass2": _flow_pass,
     "retraction": lambda reading, cur, p: _retraction(reading, cur, p),
@@ -520,7 +682,13 @@ def compute(step, reading, cur, p):
     lo, hi = reading_range(step, p)
     if not lo - 1e-9 <= reading <= hi + 1e-9:
         raise ValueError(f"{fmt(reading)} fuera de rango [{fmt(lo)}, {fmt(hi)}]")
+    choices = reading_choices(step, p)
+    if choices and not any(abs(reading - c) < 1e-6 for c in choices):
+        raise ValueError(f"{fmt(reading)} no es un valor impreso")
     return fn(reading, cur, p)
+
+UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow")  # lo que Atrás restaura
+
 
 @dataclass
 class Session:
@@ -535,9 +703,10 @@ class Session:
     values: dict = field(default_factory=dict)  # últimos valores calculados
     readings: list = field(default_factory=list)
     pa_rechecked: bool = False
-    tower: tuple | None = None   # torre de retracción leída del G-code
+    pa_flow: float | None = None    # flujo con el que se midió la PA
     calibrated: dict = field(default_factory=dict)  # clave -> [valor, paso]: lo que dieron las pruebas
     guide: dict = field(default_factory=dict)       # pasos de guía: valores que no se escriben
+    undone: list = field(default_factory=list)      # lecturas deshechas con Atrás (sin su "undo")
 
     def __post_init__(self):
         if not self.steps:
@@ -555,34 +724,66 @@ class Session:
         return {**self.base, **self.values}
 
     def params(self):
-        return {**step_params(self.step, self.bowden, self.current(), self.kind), "tower": self.tower}
+        return step_params(self.step, self.bowden, self.current(), self.kind)
+
+    def entry(self, reading, overrides=None, extra=None):
+        """La lectura del paso actual con todo lo que explica su resultado; no cambia la sesión (sirve a la vista previa)."""
+        step, cur, params = self.step, self.current(), self.params()
+        computed = compute(step, reading, cur, {**params, **(extra or {})})
+        edits = {} if step in GUIDE_STEPS else dict(overrides or {})   # la guía se copia a mano: no se edita
+        saved = {k: v for k, v in apply_overrides(computed, edits).items() if k not in OPTIONAL or v != computed[k]}
+        return {"step": step, "reading": reading, "extra": dict(extra or {}), "params": params,
+                "before": {k: cur.get(k) for k in (*computed, *STEP_READS.get(step, ()))}, "computed": computed,
+                "saved": saved, "overrides": edits}
 
     def record(self, reading, overrides=None, extra=None):
         """Aplica la lectura al paso actual (con los valores que el usuario editó), avanza
-        y devuelve los valores a escribir. `extra`: datos del paso además de la lectura (p. ej. la placa)."""
-        step, cur = self.step, self.current()
-        computed = compute(step, reading, cur, {**self.params(), **(extra or {})})
-        result = {k: v for k, v in apply_overrides(computed, overrides).items() if k not in OPTIONAL or v != computed[k]}
-        self.readings.append({"step": step, "reading": reading})
+        y devuelve los valores a escribir. `extra`: datos del paso además de la lectura (p. ej. la placa).
+        Guarda en `readings` todo lo que hace falta para explicar el resultado y para deshacerlo."""
+        step, cur, undo = self.step, self.current(), self._snapshot()
+        entry = self.entry(reading, overrides, extra)
+        result = entry["saved"]
+        validate(result)
+        self.readings.append({**entry, "undo": undo})
         self.idx += 1
         if step in GUIDE_STEPS:     # solo se muestra al final; no toca el perfil
             self.guide.update(result)
             return {}
-        if step.startswith("flow"):
-            self._recheck_pa(first_float(result["filament_flow_ratio"]), first_float(cur.get("filament_flow_ratio"), 1.0))
+        if step == "pa":
+            self.pa_flow = _flow(cur)
+        elif step.startswith("flow"):
+            self._recheck_pa(first_float(result["filament_flow_ratio"]))
         self.values.update(result)
         self.calibrated.update({k: [v, step] for k, v in result.items()})
         return result
 
-    def _recheck_pa(self, flow, before):
-        """Un cambio grande de flujo mueve la PA: se repite una vez, si la PA ya se calibró en esta sesión."""
-        if (self.level in ("standard", "thorough", "custom") and "pa" in self.steps[:self.idx]
-                and not self.pa_rechecked and abs(flow - before) >= PA_RECHECK_FLOW_DELTA):
-            self.steps.insert(self.idx, "pa")   # idx ya apunta al paso siguiente
-            self.pa_rechecked = True
+    def _snapshot(self):
+        return copy.deepcopy({k: getattr(self, k) for k in UNDO_FIELDS})
 
     def back(self):
-        self.idx = max(0, self.idx - 1)
+        """Deshace el último paso. Devuelve lo que hay que reescribir en Orca: lo que ese paso
+        escribió vuelve al valor de antes (de la sesión o de la base; sin valor conocido se deja)."""
+        if not (self.readings and "undo" in self.readings[-1]):
+            self.idx = max(0, self.idx - 1)     # sesión de 0.2.4: sin datos para deshacer
+            return {}
+        entry = self.readings.pop()
+        for k, v in entry.pop("undo").items():
+            setattr(self, k, v)
+        self.undone.append(entry)
+        cur = self.current()
+        written = {} if entry["step"] in GUIDE_STEPS else entry["saved"]
+        return {k: cur[k] for k in written if cur.get(k) not in (None, "")}
+
+    def _recheck_pa(self, flow):
+        """Un cambio grande de flujo mueve la PA: se repite una vez, al terminar el flujo, si la PA ya se calibró
+        en esta sesión. Se compara el flujo final con el de la PA (sesión vieja sin él: el de la base)."""
+        if any(x.startswith("flow") for x in self.steps[self.idx:]):
+            return                                  # falta la pasada fina: decide al final
+        measured = self.pa_flow if self.pa_flow is not None else _flow(self.base)
+        if (self.level in ("standard", "thorough", "custom") and "pa" in self.steps[:self.idx]
+                and not self.pa_rechecked and abs(round(flow * 1000) - round(measured * 1000)) >= PA_RECHECK_MILLI):
+            self.steps.insert(self.idx, "pa")   # idx ya apunta al paso siguiente
+            self.pa_rechecked = True
 
     def to_json(self):
         return json.dumps(asdict(self))
@@ -590,8 +791,7 @@ class Session:
     @classmethod
     def from_json(cls, text):
         data = json.loads(text)
-        if data.get("tower"):   # JSON guarda listas; la torre es una tupla de pares
-            data["tower"] = tuple(map(tuple, data["tower"]))
+        data.pop("tower", None)   # 0.2.4 y anteriores: torre leída del G-code, que Orca 2.5.4 no deja leer
         return cls(**data)
 
 
@@ -646,8 +846,13 @@ I18N = {
         "how_retraction": "Usa un vernier o una regla y mide desde la cama hasta la altura donde ya no aparecen hilos. Cada milímetro de torre sube la retracción un paso; el plugin calcula la longitud. Si la medida cae justo en un cambio de sección, ajusta el valor en «Se guardará». La torre de Orca no cambia la velocidad: modifícala solo si ya sabes qué valor usar.",
         "example_retraction": "Ejemplo: con inicio {start} mm y paso {step} mm, si mides {h} mm se guarda {v} mm.",
         "example_mvs": "Ejemplo: con inicio {start} mm³/s y paso {step} mm³/s, si mides {h} mm se guarda {v} mm³/s (ya con el margen).",
-        "limit_retraction": "Toda la torre tiene hilos: seca el filamento, baja la temperatura o revisa que la boquilla no gotee antes de alargar la retracción.",
-        "limit_mvs": "La impresora no falló dentro del rango: el valor real puede ser mayor; repite con un rango más alto si lo necesitas.",
+        "limit_retraction": "Los hilos siguieron hasta la cima: la longitud máxima no los quitó, así que no es una solución. Seca el filamento, baja la temperatura o revisa que la boquilla no gotee antes de alargar la retracción.",
+        "limit_mvs": "La impresora no falló dentro del rango: solo sabes que el máximo es al menos este valor. Repite con un rango más alto si lo necesitas.",
+        "pass2_range": "La pasada fina probará de {lo} a {hi}: si crees que el mejor flujo queda fuera, elige otro bloque.",
+        "limit_mvs_low": "Falló desde la base: el inicio del rango ya era demasiado. Revisa la alimentación del filamento o repite con un inicio más bajo; este valor no es fiable.",
+        "limit_retraction_edge": "Tu medida cae a menos de 0.05 mm de un cambio de sección: puede corresponder a cualquiera de las dos longitudes vecinas. Mira bien la torre en ese punto y corrige el valor en «Se guardará» si hace falta.",
+        "limit_shrink": "El cálculo se salió del rango de Orca (50–150 %) y se limitó: la pieza seguirá con algo de error. Revisa la medida o la compensación XY.",
+        "pa_adaptive": "Este filamento tiene activado el Pressure Advance adaptativo: Orca usa su modelo e ignora el valor fijo que calibres aquí. Desactívalo en el filamento si quieres usar este valor.",
         "menu_temp": "Temperatura",
         "menu_mvs": "Flujo máximo (Max flowrate)",
         "menu_pa": "Pressure advance",
@@ -816,12 +1021,15 @@ I18N = {
         "plate_textured": "PEI texturizada (Textured PEI Plate)",
         "plate_current": "Temperatura actual: {t} °C",
         "plate_unsupported": "Este filamento no admite esa placa (su temperatura es 0). Elige la otra.",
+        "plate_at_floor": "Ya está en el mínimo para este material: no conviene bajarla más. Déjala como está y revisa el Z offset (primera capa aplastada) o usa un separador, como pegamento en barra.",
         "err_plate": "Elige la placa que usas.",
         "name_xy": "Agujeros y contornos",
         "purpose_xy": "Aunque el tamaño general esté bien, los agujeros suelen salir más chicos y los contornos un poco más grandes, y las piezas no encajan. Orca lo corrige con la compensación X-Y de huecos y de contornos, que están en el perfil de proceso: este paso calcula los valores y te dice dónde ponerlos; no cambia ningún perfil.",
         "how_xy": "Arma la pieza en Orca, sin descargar nada: clic derecho en una zona vacía de la placa → Añadir Primitivo → Cubo, y ponle 20 × 20 × 5 mm. Luego clic derecho sobre el cubo → Añadir pieza negativa → Cilindro, de 10 × 10 mm y más alto que 5 mm, centrado para que atraviese el cubo. Lamínala con tu perfil de siempre e imprímela. Mide con un vernier el ancho exterior en X y en Y y promédialos; mide el agujero en dos direcciones y promédialas.",
         "ask_xy": "Diámetro medido del agujero (modelo: 10 mm):",
-        "xy_outer": "Ancho exterior medido (modelo: 20 mm):",
+        "xy_outer_x": "Ancho exterior medido en X (modelo: 20 mm):",
+        "xy_outer_y": "Ancho exterior medido en Y (modelo: 20 mm):",
+        "limit_xy_axes": "X e Y difieren más de 0.1 mm: se usa el promedio, pero un solo ajuste no corrige los dos ejes. Revisa la tensión de las correas o la rectitud de la impresora antes de compensar.",
         "xy_current": "Valores actuales en tu perfil de proceso: contornos {contour} mm, agujeros {hole} mm. El resultado ya los suma.",
         "xy_result": "Valores para tu perfil de proceso (no se guardan)",
         "xy_where": "Ponlos en la pestaña del proceso → Calidad → Precisión → «Compensación de contornos en X-Y» y «Compensación en X-Y de huecos», y guarda el perfil de proceso.",
@@ -838,6 +1046,7 @@ I18N = {
         "btn_keep": "Terminar sin restaurar",
         "btn_restore": "Restaurar valores originales",
         "restored": "Valores originales restaurados: {values}",
+        "restore_missing": "Sin valor original, no se pudo restaurar: {keys}. Revísalos en el perfil.",
         "history": "Calibraciones anteriores",
         "btn_reapply": "Aplicar de nuevo",
     },
@@ -861,8 +1070,13 @@ I18N = {
         "how_retraction": "Use calipers or a ruler and measure from the bed up to the height where strings stop appearing. Each millimetre of tower adds one retraction step; the plugin works out the length. If the measurement lands right on a section change, adjust the value under \u201cWill save\u201d. Orca's tower does not vary the speed: change it only if you already know which value to use.",
         "example_retraction": "Example: with start {start} mm and step {step} mm, measuring {h} mm saves {v} mm.",
         "example_mvs": "Example: with start {start} mm³/s and step {step} mm³/s, measuring {h} mm saves {v} mm³/s (margin included).",
-        "limit_retraction": "The whole tower has strings: dry the filament, lower the temperature or check that the nozzle is not oozing before making the retraction longer.",
-        "limit_mvs": "The printer did not fail within the range: the real value may be higher; repeat with a higher range if you need it.",
+        "limit_retraction": "Strings went all the way to the top: the longest length did not remove them, so it is not a fix. Dry the filament, lower the temperature or check that the nozzle is not oozing before making the retraction longer.",
+        "limit_mvs": "The printer did not fail within the range: you only know the maximum is at least this value. Repeat with a higher range if you need it.",
+        "pass2_range": "The fine pass will test {lo} to {hi}: if you think the best flow is outside that, pick another block.",
+        "limit_mvs_low": "It failed from the base: the start of the range was already too much. Check the filament feed or repeat with a lower start; this value is not reliable.",
+        "limit_retraction_edge": "Your measurement is within 0.05 mm of a section change: it could belong to either neighbouring length. Look closely at the tower there and fix the value under “Will save” if needed.",
+        "limit_shrink": "The result fell outside Orca's range (50–150%) and was capped: the part will keep some error. Check the measurement or the XY compensation.",
+        "pa_adaptive": "This filament has adaptive Pressure Advance on: Orca uses its model and ignores the fixed value you calibrate here. Turn it off in the filament if you want to use this value.",
         "menu_temp": "Temperature",
         "menu_mvs": "Max flowrate",
         "menu_pa": "Pressure advance",
@@ -1031,12 +1245,15 @@ I18N = {
         "plate_textured": "Textured PEI (Textured PEI Plate)",
         "plate_current": "Current temperature: {t} °C",
         "plate_unsupported": "This filament does not support that plate (its temperature is 0). Pick the other one.",
+        "plate_at_floor": "It is already at the minimum for this material: lowering it further is not advisable. Leave it as is and check the Z offset (squashed first layer) or use a release agent such as glue stick.",
         "err_plate": "Pick the plate you use.",
         "name_xy": "Holes and contours",
         "purpose_xy": "Even when the overall size is right, holes tend to come out smaller and contours slightly bigger, so parts do not fit. Orca fixes this with X-Y hole and contour compensation, which live in the process profile: this step works out the values and tells you where to enter them; it does not change any profile.",
         "how_xy": "Build the part in Orca, nothing to download: right-click an empty spot on the plate → Add Primitive → Cube, and set it to 20 × 20 × 5 mm. Then right-click the cube → Add Negative Part → Cylinder, 10 × 10 mm and taller than 5 mm, centred so it goes through the cube. Slice it with your usual profile and print it. With calipers, measure the outer width in X and in Y and average them; measure the hole in two directions and average them.",
         "ask_xy": "Measured hole diameter (model: 10 mm):",
-        "xy_outer": "Measured outer width (model: 20 mm):",
+        "xy_outer_x": "Measured outer width in X (model: 20 mm):",
+        "xy_outer_y": "Measured outer width in Y (model: 20 mm):",
+        "limit_xy_axes": "X and Y differ by more than 0.1 mm: the average is used, but one setting cannot fix both axes. Check belt tension or the printer's squareness before compensating.",
         "xy_current": "Current values in your process profile: contours {contour} mm, holes {hole} mm. The result already adds them.",
         "xy_result": "Values for your process profile (not saved)",
         "xy_where": "Enter them in the process tab → Quality → Precision → “X-Y contour compensation” and “X-Y hole compensation”, then save the process profile.",
@@ -1053,6 +1270,7 @@ I18N = {
         "btn_keep": "End without restoring",
         "btn_restore": "Restore original values",
         "restored": "Original values restored: {values}",
+        "restore_missing": "No original value, so these could not be restored: {keys}. Check them in the profile.",
         "history": "Past calibrations",
         "btn_reapply": "Apply again",
     },
@@ -1076,8 +1294,13 @@ I18N = {
         "how_retraction": "Use um paquímetro ou uma régua e meça da mesa até a altura em que os fios param de aparecer. Cada milímetro da torre aumenta a retração em um passo; o plugin calcula o comprimento. Se a medida cair bem numa troca de seção, ajuste o valor em \u201cSerá salvo\u201d. A torre do Orca não varia a velocidade: altere-a só se você já souber qual valor usar.",
         "example_retraction": "Exemplo: com início {start} mm e passo {step} mm, se você medir {h} mm salva-se {v} mm.",
         "example_mvs": "Exemplo: com início {start} mm³/s e passo {step} mm³/s, se você medir {h} mm salva-se {v} mm³/s (já com a margem).",
-        "limit_retraction": "A torre toda tem fios: seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
-        "limit_mvs": "A impressora não falhou dentro da faixa: o valor real pode ser maior; repita com uma faixa mais alta se precisar.",
+        "limit_retraction": "Os fios continuaram até o topo: a maior longitude não os eliminou, então não é uma solução. Seque o filamento, baixe a temperatura ou verifique se o bico não está pingando antes de aumentar a retração.",
+        "limit_mvs": "A impressora não falhou dentro da faixa: você só sabe que o máximo é pelo menos este valor. Repita com uma faixa mais alta se precisar.",
+        "pass2_range": "A passada fina testará de {lo} a {hi}: se achar que o melhor fluxo fica fora, escolha outro bloco.",
+        "limit_mvs_low": "Falhou desde a base: o início da faixa já era demais. Confira a alimentação do filamento ou repita com um início mais baixo; este valor não é confiável.",
+        "limit_retraction_edge": "Sua medida está a menos de 0,05 mm de uma mudança de seção: pode corresponder a qualquer uma das duas longitudes vizinhas. Olhe bem a torre nesse ponto e corrija o valor em “Será salvo” se precisar.",
+        "limit_shrink": "O resultado saiu da faixa do Orca (50–150 %) e foi limitado: a peça continuará com algum erro. Confira a medida ou a compensação XY.",
+        "pa_adaptive": "Este filamento tem o Pressure Advance adaptativo ativado: o Orca usa o modelo dele e ignora o valor fixo calibrado aqui. Desative-o no filamento se quiser usar este valor.",
         "menu_temp": "Temperatura",
         "menu_mvs": "Fluxo máximo (Max flowrate)",
         "menu_pa": "Pressure advance",
@@ -1246,12 +1469,15 @@ I18N = {
         "plate_textured": "PEI texturizada (Textured PEI Plate)",
         "plate_current": "Temperatura atual: {t} °C",
         "plate_unsupported": "Este filamento não aceita essa placa (a temperatura dela é 0). Escolha a outra.",
+        "plate_at_floor": "Já está no mínimo para este material: não convém baixar mais. Deixe como está e confira o Z offset (primeira camada esmagada) ou use um separador, como cola em bastão.",
         "err_plate": "Escolha a placa que você usa.",
         "name_xy": "Furos e contornos",
         "purpose_xy": "Mesmo com o tamanho geral certo, os furos costumam sair menores e os contornos um pouco maiores, e as peças não se encaixam. O Orca corrige isso com a compensação XY de furos e de contornos, que ficam no perfil de processo: esta etapa calcula os valores e diz onde colocá-los; não altera nenhum perfil.",
         "how_xy": "Monte a peça no Orca, sem baixar nada: clique direito num espaço vazio da placa → Adicionar Primitivo → Cubo, e defina 20 × 20 × 5 mm. Depois clique direito no cubo → Adicionar Peça Negativa → Cilindro, de 10 × 10 mm e mais alto que 5 mm, centralizado para atravessar o cubo. Fatie com o seu perfil de sempre e imprima. Com um paquímetro, meça a largura externa em X e em Y e tire a média; meça o furo em duas direções e tire a média.",
         "ask_xy": "Diâmetro medido do furo (modelo: 10 mm):",
-        "xy_outer": "Largura externa medida (modelo: 20 mm):",
+        "xy_outer_x": "Largura externa medida em X (modelo: 20 mm):",
+        "xy_outer_y": "Largura externa medida em Y (modelo: 20 mm):",
+        "limit_xy_axes": "X e Y diferem mais de 0,1 mm: usa-se a média, mas um único ajuste não corrige os dois eixos. Confira a tensão das correias ou o esquadro da impressora antes de compensar.",
         "xy_current": "Valores atuais no seu perfil de processo: contornos {contour} mm, furos {hole} mm. O resultado já os soma.",
         "xy_result": "Valores para o seu perfil de processo (não são salvos)",
         "xy_where": "Coloque-os na aba do processo → Qualidade → Precisão → «Compensação de contornos XY» e «Compensação de furos XY», e salve o perfil de processo.",
@@ -1268,6 +1494,7 @@ I18N = {
         "btn_keep": "Encerrar sem restaurar",
         "btn_restore": "Restaurar valores originais",
         "restored": "Valores originais restaurados: {values}",
+        "restore_missing": "Sem valor original, não foi possível restaurar: {keys}. Confira no perfil.",
         "history": "Calibrações anteriores",
         "btn_reapply": "Aplicar de novo",
     },
@@ -1344,6 +1571,11 @@ def restore_values(s):
     return {k: s.base[k] for k in s.values if s.base.get(k, "") != ""}
 
 
+def unrestorable(s):
+    """Lo que el wizard cambió y no tenía valor antes: no se puede volver atrás."""
+    return [k for k in s.values if s.base.get(k, "") == ""]
+
+
 READING_UNITS = {"temp": "°C", "mvs": "mm", "retraction": "mm", "bed": "°C"}
 
 
@@ -1373,6 +1605,8 @@ def step_view(s, tr, ctx=None):
         "max": hi,
         "can_back": s.idx > 0,
     }
+    if ctx.get("caution"):
+        view["caution"] = tr[ctx["caution"]]
     view.update(_STEP_EXTRAS.get(s.step, _dialog_view)(s, p, tr, ctx))
     return view
 
@@ -1402,7 +1636,7 @@ _STEP_EXTRAS = {
 def plate_view(pid, current, floor, tr):
     lo, hi = plate_range(current, floor)
     return {"id": pid, "label": tr[f"plate_{pid}"], "current": current, "min": lo, "max": hi,
-            "suggest": max(lo, current - BED_SUGGEST), "unsupported": current <= 0}
+            "suggest": max(lo, current - BED_SUGGEST), "unsupported": current <= 0, "at_floor": 0 < current <= floor}
 
 
 UNITS = {
@@ -1417,22 +1651,52 @@ UNITS = {
 }
 
 
+# Límites de Orca (PrintConfig.cpp v2.5.4): (mínimo, máximo), None = sin tope. Las de OPEN_MIN no admiten
+# el mínimo: Orca rechaza un flujo <= 0 (validate) y la MVS "no puede ser cero" (tooltip).
+TEMP_LIMITS = (0, 1500)     # max_temp
+LIMITS = {
+    "nozzle_temperature": TEMP_LIMITS,
+    "nozzle_temperature_initial_layer": TEMP_LIMITS,
+    "filament_max_volumetric_speed": (0, None),
+    "pressure_advance": (0, 2),
+    "filament_flow_ratio": (0, 2),
+    "filament_retraction_length": (0, None),
+    "filament_retraction_speed": (0, None),
+    "filament_shrink": (50, 150),
+    **{key: (0, 300) for plate in PLATES.values() for key in plate[:2]},
+    **{key: (None, None) for key in XY_KEYS},   # con signo: agrandar o achicar
+}
+OPEN_MIN = {"filament_flow_ratio", "filament_max_volumetric_speed", "filament_retraction_speed"}
+
+
+def _in_limits(k, x):
+    lo, hi = LIMITS[k]
+    low_ok = lo is None or (x > lo if k in OPEN_MIN else x >= lo)
+    return math.isfinite(x) and low_ok and (hi is None or x <= hi)
+
+
+def validate(values):
+    """Lanza ValueError si un valor no es un número finito dentro de los límites de Orca. nil se respeta."""
+    bad = [f"{k} = {v}" for k, v in values.items()
+           if v != "nil" and k in LIMITS and not _in_limits(k, first_float(v, math.nan))]
+    if bad:
+        raise ValueError(", ".join(bad))
+
+
 def apply_overrides(result, overrides):
-    """Sustituye en `result` los valores editados a mano. Solo claves del propio paso."""
+    """Sustituye en `result` los valores editados a mano. Solo claves del propio paso; los límites los pone `validate`."""
     out = dict(result)
     for k, v in (overrides or {}).items():
         if k not in out or k == "enable_pressure_advance":
             continue
         x = float(v)
-        if not x >= 0:
-            raise ValueError(f"{k}: {v}")
         out[k] = str(int(round(x))) if UNITS.get(k) == "°C" else fmt(x)
     return out
 
 
 def editable_fields(values, tr):
-    """[[clave, etiqueta, valor, unidad]] para editar antes de guardar."""
-    return [[k, tr.get("k_" + k, k), v, UNITS.get(k, "")]
+    """[[clave, etiqueta, valor, unidad, mínimo, máximo]] para editar antes de guardar."""
+    return [[k, tr.get("k_" + k, k), v, UNITS.get(k, ""), *LIMITS.get(k, (None, None))]
             for k, v in values.items() if k != "enable_pressure_advance"]
 
 
@@ -1453,7 +1717,10 @@ def filament_base(preset, i, printer, keys=KEYS):
         if raw is None:
             continue
         raw = variant_get(raw, i).strip()
-        base[key] = "nil" if key in NULLABLE and raw == "nil" else fmt(first_float(raw))
+        if key in NULLABLE and raw == "nil":
+            base[key] = "nil"
+        elif (x := first_float(raw, None)) is not None:     # ilegible (o nil donde no cabe): como ausente
+            base[key] = fmt(x)
     # ponytail: primera columna; el wizard ya rechaza impresoras con variantes mezcladas.
     speed = config_or_none(printer, "retraction_speed")
     if speed is not None:
@@ -1781,6 +2048,7 @@ function viewStep(m){
   let h=header(m.progress+" · "+m.title,true,true);
   h+=`<ol class="stepper" aria-label="${esc(m.progress)}">`+m.steps.map((s,i)=>`<li class="${i<m.current?"done":i===m.current?"cur":""}" title="${esc(s)}" ${i===m.current?'aria-current="step"':""}><span class="sr">${esc(s)}</span></li>`).join("")+`</ol>`;
   h+=tip("purpose",ICON_INFO,T.purpose_title,m.purpose);
+  if(m.caution)h+=`<div class="notice warn" role="note">${ICON_WARN}<span>${esc(m.caution)}</span></div>`;
   if(m.plates){
     h+=tip("how",ICON_HELP,T.how_title,m.how);
     h+=`<fieldset class="field" style="border:0;padding:0" aria-describedby="plate-err"><legend style="font-weight:600;margin-bottom:4px">${esc(T.plate_legend)}</legend><div class="chips">`;
@@ -1791,7 +2059,7 @@ function viewStep(m){
   }else if(m.xy){
     h+=tip("how",ICON_HELP,T.how_title,m.how);
     h+=`<p class="help">${esc(T.xy_current.replace("{contour}",m.process.xy_contour_compensation??0).replace("{hole}",m.process.xy_hole_compensation??0))}</p>`;
-    h+=`<div class="field"><label for="o">${esc(T.xy_outer)}</label><input id="o" type="number" step="any" min="18" max="22" inputmode="decimal" aria-describedby="o-err"><p class="error" id="o-err" aria-live="polite"></p></div>`;
+    h+=["o","oy"].map(id=>`<div class="field"><label for="${id}">${esc(id==="o"?T.xy_outer_x:T.xy_outer_y)}</label><input id="${id}" type="number" step="any" min="18" max="22" inputmode="decimal" aria-describedby="${id}-err"><p class="error" id="${id}-err" aria-live="polite"></p></div>`).join("");
     h+=`<div class="field"><label for="r">${esc(m.ask)}</label><input id="r" type="number" step="any" inputmode="decimal" min="${m.min}" max="${m.max}" aria-describedby="r-help r-err">`;
     h+=`<p class="help" id="r-help">${esc(m.range)}</p><p class="error" id="r-err" aria-live="polite"></p></div>`;
   }else if(m.measure){
@@ -1813,7 +2081,7 @@ function viewStep(m){
       h+=`<p class="help" id="r-help">${esc(m.range)}</p><p class="error" id="r-err" aria-live="polite"></p></div>`;
     }
   }
-  h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
+  h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help" id="preview-f"></p><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
   h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
   return h+diagBtn();
@@ -1823,7 +2091,7 @@ const plateOf=()=>{const c=document.querySelector('input[name=plate]:checked');r
 function pickPlate(){
   const p=plateOf(),r=$("r");if(!p)return;
   $("plate-err").textContent="";
-  $("plate-cur").textContent=T.plate_current.replace("{t}",p.current);
+  $("plate-cur").textContent=T.plate_current.replace("{t}",p.current)+(p.at_floor?" "+T.plate_at_floor:"");
   $("bed-f").hidden=p.unsupported;$("next").disabled=p.unsupported;
   if(p.unsupported){$("plate-err").textContent=T.plate_unsupported;$("preview").hidden=true;return;}
   last.min=p.min;last.max=p.max;r.min=p.min;r.max=p.max;
@@ -1831,24 +2099,32 @@ function pickPlate(){
   r.value=p.suggest;validReading(false);preview();
 }
 function extra(){
-  if(last.xy)return {outer:parseFloat($("o").value)};
+  if(last.xy)return {outer_x:parseFloat($("o").value),outer_y:parseFloat($("oy").value)};
   const p=last.plates?plateOf():null;return p?{plate:p.id}:{};
 }
 // Ancho exterior del paso xy: mismo rango que valida el plugin (18-22 mm).
 function validOuter(show){
-  const o=$("o"),v=parseFloat(o.value),bad=isNaN(v)||v<18||v>22;
-  if(show||o.value!==""){o.setAttribute("aria-invalid",bad?"true":"false");$("o-err").textContent=bad?(o.value===""?T.err_empty:T.err_range.replace("{min}",18).replace("{max}",22)):"";}
-  return !bad;
+  let ok=true;
+  for(const id of ["o","oy"]){
+    const o=$(id),v=parseFloat(o.value),bad=isNaN(v)||v<18||v>22;
+    if(show||o.value!==""){o.setAttribute("aria-invalid",bad?"true":"false");$(id+"-err").textContent=bad?(o.value===""?T.err_empty:T.err_range.replace("{min}",18).replace("{max}",22)):"";}
+    if(bad)ok=false;
+  }
+  return ok;
 }
 function readingValue(){
   if(last.measure){const e=parseFloat($("e").value),r=parseFloat($("r").value);return e>0&&r>0?String(100*r/e):"";}
   if(last.choices){const c=document.querySelector('input[name=r]:checked');return c?c.value:"";}
   return $("r").value.trim();
 }
-let pvTimer=null;
+// La vista previa vieja no cuenta: al cambiar la entrada se desactiva (y sus ediciones se olvidan),
+// y solo se pinta la respuesta a la última petición (seq).
+let pvTimer=null,pvSeq=0;
 function preview(){
   clearTimeout(pvTimer);
-  pvTimer=setTimeout(()=>{const v=readingValue();if(v!==""&&!isNaN(parseFloat(v)))orca.postMessage({action:"preview",value:parseFloat(v),extra:extra()});else $("preview").hidden=true;},150);
+  document.querySelectorAll("#preview-v input").forEach(i=>{i.disabled=true;delete i.dataset.edited;});
+  const seq=++pvSeq;
+  pvTimer=setTimeout(()=>{const v=readingValue();if(v!==""&&!isNaN(parseFloat(v)))orca.postMessage({action:"preview",value:parseFloat(v),extra:extra(),seq:seq});else $("preview").hidden=true;},150);
 }
 function validReading(show){
   const m=last,v=readingValue(),err=$("r-err");
@@ -1860,13 +2136,15 @@ function validReading(show){
   if(show||v!==""){if(!m.choices)$("r").setAttribute("aria-invalid",msg?"true":"false");err.textContent=msg;}
   return !msg;
 }
+// Solo lo que el usuario editó a mano: lo demás lo calcula el plugin con la última lectura.
 function overrides(){
   const o={};let ok=true;
-  document.querySelectorAll("#preview-v input").forEach(i=>{
-    const empty=i.value.trim()==="",bad=empty||!(parseFloat(i.value)>=0);
+  document.querySelectorAll("#preview-v input[data-edited]:not([disabled])").forEach(i=>{
+    const v=parseFloat(i.value),lo=i.min===""?-Infinity:parseFloat(i.min),hi=i.max===""?Infinity:parseFloat(i.max);
+    const empty=i.value.trim()==="",bad=empty||isNaN(v)||v<lo||v>hi;
     i.setAttribute("aria-invalid",bad?"true":"false");
-    $(i.id+"-err").textContent=bad?(empty?T.err_empty:T.err_range.replace("{min}","0").replace("{max}","∞")):"";
-    if(bad)ok=false;else o[i.dataset.key]=parseFloat(i.value);
+    $(i.id+"-err").textContent=bad?(empty?T.err_empty:T.err_range.replace("{min}",i.min||"−∞").replace("{max}",i.max||"∞")):"";
+    if(bad)ok=false;else o[i.dataset.key]=v;
   });
   return ok?o:null;
 }
@@ -1874,7 +2152,7 @@ function submitReading(){
   const o=overrides();
   if(o===null){document.querySelector('#preview-v input[aria-invalid=true]').focus();return;}
   if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:extra()});
-  else if(last.xy&&!validOuter(false))$("o").focus();
+  else if(last.xy&&!validOuter(false))document.querySelector('#o[aria-invalid=true],#oy[aria-invalid=true]').focus();
   else (last.choices||(last.plates&&!plateOf())?document.querySelector('input[name=r],input[name=plate]'):$("r")).focus();
 }
 let OPENER=null;
@@ -1972,10 +2250,13 @@ function render(m){
   if(m.screen==="diagnostic"){showDiag(m.text);return;}
   if(m.screen==="catalog"){if(last&&last.screen==="start")refreshCatalog(m);return;}
   if(m.screen==="preview"){
-    const p=$("preview");if(!p)return;
+    const p=$("preview");if(!p||(m.seq!==undefined&&m.seq!==pvSeq))return;   // respuesta vieja
     p.hidden=!m.fields.length;
     p.querySelector("legend").textContent=m.guide?T.xy_result:T.will_save;
-    $("preview-v").innerHTML=m.fields.map(f=>{const id="ov-"+esc(f[0]);return `<div class="pf"><label for="${id}">${esc(f[1])}</label><input id="${id}" data-key="${esc(f[0])}" type="number" min="0" step="any" inputmode="decimal" value="${esc(f[2])}" aria-describedby="${id}-err"><span class="unit">${esc(f[3])}</span><p class="error full" id="${id}-err" aria-live="polite"></p></div>`;}).join("");
+    // La guía (xy) se copia a mano al perfil de proceso: solo lectura.
+    const lim=(a,v)=>v===null||v===undefined?"":` ${a}="${esc(v)}"`;
+    $("preview-v").innerHTML=m.fields.map(f=>{const id="ov-"+esc(f[0]);return `<div class="pf"><label for="${id}">${esc(f[1])}</label><input id="${id}" data-key="${esc(f[0])}" type="number"${lim("min",f[4])}${lim("max",f[5])} step="any" inputmode="decimal" value="${esc(f[2])}"${m.guide?" readonly":""} oninput="this.dataset.edited=1" aria-describedby="${id}-err"><span class="unit">${esc(f[3])}</span><p class="error full" id="${id}-err" aria-live="polite"></p></div>`;}).join("");
+    $("preview-f").textContent=m.formula||"";
     // Solo se reescribe si el aviso cambia: cada tecla repinta la vista previa y no debe repetirlo.
     const lm=$("preview-limit"),lt=m.limit||"";
     if(lm.dataset.t!==lt){lm.dataset.t=lt;lm.innerHTML=lt?`<div class="notice warn">${ICON_WARN}<span>${esc(lt)}</span></div>`:"";}
@@ -1989,7 +2270,7 @@ function render(m){
   if(m.screen==="start")fillFil(m.filament);
   if(m.screen==="summary")pickColor(COLOR0);
   if(m.screen==="step"){
-    const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r,#e,#o");
+    const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r,#e,#o,#oy");
     inputs.forEach(i=>{i.addEventListener(m.choices?"change":"input",()=>{validReading(false);preview();});i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();});});
     if(m.plates){if(plateOf()){pickPlate();$("r").focus();}else document.querySelector('input[name=plate]').focus();return;}
     if(!m.choices){$(m.measure?"e":m.xy?"o":"r").focus();return;}
@@ -2128,15 +2409,28 @@ if orca is not None:
                 return dict.fromkeys(XY_KEYS, 0.0)
 
         def _step_ctx(self, s):
+            if s.step == "pa":
+                return self._pa_ctx(s)
             if s.step == "bed":
                 return {"plate": self._default_plate()}
             if s.step == "xy":
                 return {"process": self._process_xy()}
             return {}
 
+        def _pa_ctx(self, s):
+            """Con PA adaptativa Orca ignora la PA fija. ponytail: cualquier variante activa basta para avisar."""
+            preset = orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
+            raw = config_or_none(preset, "adaptive_pressure_advance")
+            return {"caution": "pa_adaptive"} if "1" in str(raw or "").split(",") else {}
+
         def _step_extra(self, s, msg):
             """Datos del paso que manda la página, más los de Orca que el cálculo necesita."""
             extra = dict(msg.get("extra") or {})
+            if s.step in FLOW0_STEPS:
+                preset = orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
+                flow0 = first_float(variant_get(config_or_none(preset, "filament_flow_ratio"), 0), None)
+                if flow0:
+                    extra["flow0"] = flow0
             if s.step == "xy":
                 cur = self._process_xy()
                 extra.update(cur_contour=cur["xy_contour_compensation"], cur_hole=cur["xy_hole_compensation"])
@@ -2160,13 +2454,15 @@ if orca is not None:
                 return []
             return data if isinstance(data, list) else []
 
-        def _remember(self, s, name):
+        def _remember(self, s, name, applied):
             try:
                 printer = orca.host.preset_bundle().current_printer_preset().name
             except Exception:
                 printer = ""
-            entry = {"date": date.today().isoformat(), "filament": s.filament, "name": name,
-                     "printer": printer, "values": s.values}
+            # Lo que se escribió de verdad (con lo editado en el resumen) y las lecturas que lo explican.
+            entry = {"date": date.today().isoformat(), "filament": s.filament, "name": name, "printer": printer,
+                     "values": applied, "readings": [{k: v for k, v in r.items() if k != "undo"} for r in s.readings],
+                     "guide": s.guide}
             # ponytail: tope fijo; si alguien necesita más, paginar.
             self._history_file().write_text(json.dumps([entry, *self._history()][:HISTORY_MAX]))
 
@@ -2275,7 +2571,7 @@ if orca is not None:
             if s.done:
                 cur = s.base
                 rows = [[tr.get(f"k_{k}", k), show_value(k, cur.get(k, "-"), tr), show_value(k, v, tr)]
-                        for k, v in s.values.items() if k != "enable_pressure_advance"]
+                        for k, v in s.values.items()]
                 now = s.current()      # el formulario parte de lo calibrado (p. ej. la contracción)
                 basic = [[k, tr[f"b_{k}"], kind, now.get(k, ""), unit, lo, hi]
                          for k, kind, unit, lo, hi in BASIC_FIELDS]
@@ -2389,30 +2685,38 @@ if orca is not None:
             self._show_step(s, tr)
 
         def _do_back(self, msg, s, tr):
-            s.back()
+            values = s.back()
+            if values:
+                self._apply(s.slot, values, tr)
             self._save(s)
             self._show_step(s, tr)
 
         def _do_preview(self, msg, s, tr):
-            # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos.
+            # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos. `seq`: la página descarta respuestas viejas.
+            seq = {"seq": msg["seq"]} if "seq" in msg else {}
             try:
-                value, p = float(msg.get("value")), {**s.params(), **self._step_extra(s, msg)}
-                fields = editable_fields(compute(s.step, value, s.current(), p), tr)
+                value, extra = float(msg.get("value")), self._step_extra(s, msg)
+                entry = s.entry(value, None, extra)
             except (TypeError, ValueError):
-                self._post({"screen": "preview", "fields": []})
+                self._post({"screen": "preview", "fields": [], **seq})
                 return
-            limit = reading_limit(s.step, value, p)
-            self._post({"screen": "preview", "fields": fields, **({"guide": True} if s.step in GUIDE_STEPS else {}),
-                        **({"limit": tr[limit]} if limit else {})})
+            limit = reading_limit(s.step, value, {**s.params(), **extra}, s.current())
+            hint = pass2_hint(entry, tr)
+            self._post({"screen": "preview", "fields": editable_fields(entry["computed"], tr),
+                        **({"guide": True} if s.step in GUIDE_STEPS else {}),
+                        **({"limit": tr[limit]} if limit else {}), "formula": " ".join(filter(None, (formula_text(entry, tr), hint))),
+                        **seq})
 
         def _do_launch(self, msg, s, tr):
+            if self._drifted(msg, s, tr):
+                return
             ok = self._auto_launch(s)
             self._show_step(s, tr, tr["auto_ready"] if ok else tr["auto_failed"], not ok)
 
         def _live(self, s, tr):
             """Lo que el perfil tiene ahora, con la misma columna de variante que escribe _apply."""
             preset, i = self._variant(s.slot, tr)
-            return filament_base(preset, i, orca.host.preset_bundle().current_printer_preset(), s.values)
+            return filament_base(preset, i, orca.host.preset_bundle().current_printer_preset())
 
         def _drift_rows(self, s, rows, tr):
             def step_name(k):
@@ -2422,24 +2726,31 @@ if orca is not None:
 
         def _drifted(self, msg, s, tr):
             """Orca pudo descartar lo aplicado al crear una prueba. True si hay que esperar la elección del usuario."""
-            rows = drift(s.values, self._live(s, tr))
+            # Todas las claves, no solo las que escribió la sesión: un cambio hecho en Orca también cambia la prueba.
+            rows = drift({k: v for k, v in s.current().items() if k in KEYS}, self._live(s, tr))
             if not rows:
                 return False
             choice = msg.get("drift")
             if choice == "session":
                 self._apply(s.slot, {k: v for k, v, _ in rows}, tr)
             elif choice == "current":   # no se escribe nada; los resultados siguen en s.calibrated
-                for k, _, cur in rows:
-                    if cur is None:
-                        s.values.pop(k, None)
-                    else:
-                        s.values[k] = cur
-                self._save(s)
+                self._keep_current(s, msg, rows)
             else:
                 pending = {k: v for k, v in msg.items() if k != "view"}
                 self._post({"screen": "drift", "rows": self._drift_rows(s, rows, tr), "pending": pending})
                 return True
             return False
+
+        def _keep_current(self, s, msg, rows):
+            """El usuario sigue con lo que Orca tiene ahora."""
+            for k, _, cur in rows:
+                (msg.get("overrides") or {}).pop(k, None)   # una edición hecha sobre la base vieja ya no vale
+                target = s.values if k in s.values else s.base   # fuera de la sesión: el cambio pasa a la base
+                if cur is None:
+                    target.pop(k, None)
+                else:
+                    target[k] = cur
+            self._save(s)
 
         def _do_use_calibrated(self, msg, s, tr):
             values = unused_calibrated(s)
@@ -2472,17 +2783,21 @@ if orca is not None:
                 return
             name, extras = finish_extras(msg, profile_name(s, tr), s.current())
             # Reaplicar todo: una prueba pudo crear un proyecto nuevo y descartarlo.
-            self._apply(s.slot, {**s.values, **extras}, tr)
-            self._remember(s, name)
+            applied = {**s.values, **extras}
+            self._apply(s.slot, applied, tr)
+            self._remember(s, name, applied)
             self._clear()
             self._done_saving(s.slot, name, tr)
 
         def _do_restore(self, msg, s, tr):
-            values = restore_values(s)
+            values, missing = restore_values(s), [tr.get(f"k_{k}", k) for k in unrestorable(s)]
             if values:
                 self._apply(s.slot, values, tr)
             self._clear()
-            self._show_start(tr, tr["restored"].format(values=describe(values, tr)) if values else None)
+            notice = [tr["restored"].format(values=describe(values, tr))] if values else []
+            if missing:
+                notice.append(tr["restore_missing"].format(keys=", ".join(missing)))
+            self._show_start(tr, " ".join(notice) or None)
 
         def _do_reapply(self, msg, s, tr):
             if s is not None:               # hay una calibración abierta: no mezclar
@@ -2509,8 +2824,7 @@ if orca is not None:
             if _tools() is None:
                 return False
             try:
-                # Solo los parámetros de la prueba: la torre leída es dato nuestro, no de Orca.
-                args = {k: v for k, v in s.params().items() if k != "tower"}
+                args = dict(s.params())
                 args.update(filament_slot=s.slot, silent=True, preset_changes="keep")
                 _call_tool("calibration_generate_test", args)
                 _call_tool("plate_slice", {"plates": "current"})

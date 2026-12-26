@@ -21,6 +21,12 @@ jobs:
       - run: python test_filament_calibrator.py
       - name: Changelog has the plugin version
         run: sh .github/release-notes.sh > /dev/null || { echo "::error::Add a section for the plugin version to CHANGELOG.md"; exit 1; }
+      - name: Changelog is plain text and fits the plugin hub
+        run: |
+          # Orca muestra el changelog sin renderizar Markdown, y el hub lo corta en 4000 caracteres.
+          notes=$(sh .github/release-notes.sh)
+          if printf '%s\n' "$notes" | grep -n '[*`]'; then echo "::error::CHANGELOG.md: no asterisks or backticks, Orca shows plain text"; exit 1; fi
+          [ "$(printf '%s' "$notes" | wc -c)" -le 3900 ] || { echo "::error::CHANGELOG.md section over 3900 characters"; exit 1; }
       - name: Page JS syntax
         run: |
           python -c "import re,filament_calibrator_any as f; open('page.js','w').write(re.search(r'<script>(.*)</script>', f.PAGE, re.S).group(1))"

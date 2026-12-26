@@ -70,7 +70,9 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 | Thorough | Like Standard, with 2-pass flow ratio (coarse + fine) |
 | Custom | The ones you tick, from Thorough's list. They all start ticked. The two flow ratio passes go together, since the second refines the first. They run in the usual order, whatever order you tick them in. |
 
-If flow ratio changes by 0.03 or more, Standard and Thorough repeat the pressure advance test once. Custom does too, but only if you picked pressure advance.
+When the flow ratio tests are done, if the final flow ratio is 0.03 or more away from the one pressure advance was measured with, Standard and Thorough repeat the pressure advance test once. Custom does too, but only if you picked pressure advance. Quick never repeats it, to stay quick.
+
+**Back** undoes the last step: the settings it wrote go back to what they were before it, so entering the same reading again gives the same result.
 
 ### I have a problem
 
@@ -87,9 +89,9 @@ Pick one or more symptoms and the wizard runs only the tests that fix them, in t
 | Holes too small or parts that do not fit | Part size, then Holes and contours (guide only, see below) |
 | Part sticks too hard to the PEI plate | Bed temperature: no test print; lowers the bed temperature for the plate you use |
 
-**Bed temperature:** pick Smooth PEI or Textured PEI. The plate selected in Orca's plate bar comes pre-selected, or else the one you picked last time. The wizard suggests 5 °C less, at most 20 °C less and never below a per-material minimum (PLA 45, PETG 60, ABS/ASA 80 °C). The first-layer temperature drops by the same amount. If the filament has 0 for that plate (unsupported), the step says so. Before lowering it, let the plate cool before removing the part; with PETG or TPU on smooth PEI, use glue stick as a release layer instead.
+**Bed temperature:** pick Smooth PEI or Textured PEI. The plate selected in Orca's plate bar comes pre-selected, or else the one you picked last time. The wizard suggests 5 °C less, at most 20 °C less and never below a per-material minimum (PLA 45, PETG 60, ABS/ASA 80 °C). The first-layer temperature keeps its difference from the other layers, but does not drop below that minimum. If the plate is already at the minimum, the step says so and you can leave it as it is. If the filament has 0 for that plate (unsupported), the step says so. Before lowering it, let the plate cool before removing the part; with PETG or TPU on smooth PEI, use glue stick as a release layer instead.
 
-**Holes and contours** writes nothing. Its settings (`xy_hole_compensation`, `xy_contour_compensation`) live in the process profile, which the wizard does not edit. It explains how to build a 20 × 20 × 5 mm cube with a 10 mm hole in Orca (Add Primitive → Cube, Add Negative Part → Cylinder), takes your two measurements and shows the values to enter under Quality → Precision, already added to the ones you have.
+**Holes and contours** writes nothing. Its settings (`xy_hole_compensation`, `xy_contour_compensation`) live in the process profile, which the wizard does not edit. It explains how to build a 20 × 20 × 5 mm cube with a 10 mm hole in Orca (Add Primitive → Cube, Add Negative Part → Cylinder), takes your measurements (outer width in X and in Y, and the hole) and shows the values to enter under Quality → Precision, already added to the ones you have. It uses the average of X and Y, and warns when they differ by more than 0.1 mm, since one setting cannot fix both axes.
 
 Other filament settings only. Elephant's foot, cooling and similar problems belong to the process profile.
 
@@ -101,14 +103,14 @@ Other filament settings only. Elephant's foot, cooling and similar problems belo
 
 | Test | From your reading |
 |---|---|
-| Temperature | The temperature of the chosen block. Nozzle and first layer can be edited separately. |
-| Max volumetric speed | `(start + height × step) × 0.85` (15% safety margin) |
+| Temperature | The temperature of the chosen block. The first layer keeps its difference: `chosen + (current first layer − current other layers)`. Both can be edited. |
+| Max volumetric speed | `(start + height × step) × 0.85` (15% safety margin). The height goes up to `(end − start + 1) / step`, where Orca cuts the tower. |
 | Pressure advance | The value printed next to the chosen pattern |
 | Flow ratio YOLO | `current + modifier` |
 | Flow ratio 2-pass | `current × (100 + modifier) / 100` |
 | Retraction | `start + floor(height − 0.4) × step`, the same formula Orca uses to build the tower. The current retraction speed (the printer's, if the filament has none) is shown for editing; the tower does not test speed. |
 | Part size | `current shrinkage × measured / model size`, kept within Orca's 50–150% |
-| Bed temperature | The temperature you enter; the first layer drops by the same amount |
+| Bed temperature | The temperature you enter; the first layer keeps its difference (`chosen + (current first layer − current plate)`), not below the material minimum |
 | Holes and contours | `hole = current + (10 − measured hole) / 2`, `contour = current + (20 − measured width) / 2`. Halved because Orca moves each edge, so the diameter changes twice the value. Shown only, never written. |
 
 ## Requirements
@@ -183,13 +185,27 @@ CI runs the tests and checks the page's JavaScript syntax on every push and pull
 
 The release workflow checks that the tag matches the plugin version, runs the tests, takes the release notes from that version's section of the changelog (or, if there is none, from the commits since the previous tag), and leaves a draft GitHub release with `filament_calibrator_any.py` attached. Publishing it runs a second workflow that uploads the same file and notes as a new version on the OrcaCloud plugin hub, through the repository connection set up in the hub (*Edit plugin → GitHub publishing*); no secrets are needed. The tag must be higher than the version already on the hub.
 
+Results are rounded as decimals, half up (4.25 → 4.3), not with binary floating point. *Will save* shows the formula with your numbers. Every value is checked against Orca's limits before it is written (for example flow ratio above 0 and up to 2, pressure advance 0–2), whether it was computed or edited by hand.
+
+Orca builds the YOLO and max volumetric speed tests with the flow ratio of the first nozzle variant. On printers whose filament has more than one variant, the wizard corrects for that: YOLO becomes `current + modifier × current / first-variant flow`, and max volumetric speed is multiplied by `current / first-variant flow`. With a single variant both are the formulas above.
+
+Warnings under *Will save*:
+
+- **Max volumetric speed:** the test failed from the base, or it never failed, so the maximum is only a lower bound.
+- **Retraction:**
+  - the measurement is within 0.05 mm of a section change;
+  - the strings reached the top of the tower.
+- **Part size:** shrinkage was capped at 50 or 150%.
+- **Holes and contours:** X and Y differ.
+
 ## Limitations
 
-- In 2.5.x, applied values are not saved to disk until you press Save. When a test creates a new project, Orca asks whether to keep unsaved changes; if they were discarded, the wizard notices at the next reading (and before saving), shows current vs. calibrated values and lets you choose. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
+- In 2.5.x, applied values are not saved to disk until you press Save. When a test creates a new project, Orca asks whether to keep unsaved changes; if they were discarded, the wizard notices at the next reading, before generating a test and before saving. It shows current vs. calibrated values and lets you choose. This covers every setting the wizard uses, including ones you changed yourself in Orca, since the test was printed with them. The wizard cannot know which profile a printed test actually used, so pick the values you printed with. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
 - *Copy diagnostics* (on each step and on error screens) copies the plugin and Orca versions, the printer, the filament and the session, without print hosts or credentials, to paste into a bug report. Nothing is sent anywhere.
 - While Orca's calibration dialog is open, the panel next to Prepare can be read but not clicked: the dialog blocks the whole window.
 - The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
+- If pressure advance is adaptive in the filament, Orca ignores the fixed value; the pressure advance step warns about it.
 - Not affiliated with the OrcaSlicer project.
 
 ## License

@@ -5,8 +5,8 @@
 Un `orca` falso (catálogo, selección por begin_update, transacciones, storage, ventana)
 deja probar también la capa de Orca: on_message() recibe mensajes como los manda la página.
 """
+import itertools
 import json
-import os
 import re
 import subprocess
 import sys
@@ -166,16 +166,16 @@ _install_fake_orca()
 
 import filament_calibrator_any as fc  # noqa: E402
 from filament_calibrator_any import (I18N, custom_steps, CUSTOM, default_plate, plate_view, same_value, xy_compensation, diagnostic, drift, redact, SYMPTOMS, lang_of, restore_values, steps_for, apply_overrides, describe, LEVELS, Session, clean, compute, filament_kind, finish_extras,
-                                     filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_gcode, tower_from_params, tower_mismatch, tower_range,
+                                     filament_base, first_float, fmt, reading_choices, reading_limit, reading_range, step_params, length_at, tower_from_params, tower_range,
                                      step_view, variant_get, variant_index, variant_set, FilamentWizard, PAGE, TAB_ICON)
 
 
 def check_compute():
     base = {"filament_flow_ratio": "0.98", "nozzle_temperature": "220"}
     yolo = compute("flow_yolo", -0.02, base, step_params("flow_yolo", False, base))
-    pass1 = compute("flow_pass1", -2, base, step_params("flow_pass1", False, base))
+    pass1 = compute("flow_pass1", -5, base, step_params("flow_pass1", False, base))
     assert yolo == {"filament_flow_ratio": "0.96"}, yolo          # aditiva
-    assert pass1 == {"filament_flow_ratio": "0.96"}, pass1        # 0.98 * 98/100 = 0.9604
+    assert pass1 == {"filament_flow_ratio": "0.931"}, pass1       # 0.98 * 95/100
     assert compute("flow_pass1", 5, base, {})["filament_flow_ratio"] == "1.029"
     assert compute("flow_yolo", 0.05, base, {})["filament_flow_ratio"] == "1.03"
 
@@ -188,7 +188,7 @@ def check_compute():
     p = step_params("mvs", False, base)
     assert compute("mvs", 20, base, p) == {"filament_max_volumetric_speed": "12.8"}  # (5+10)*0.85
     assert compute("mvs", 30, base, p) == {"filament_max_volumetric_speed": "17"}    # tope: (20-5)/0.5 = 30 mm
-    assert compute("mvs", 0, base, p) == {"filament_max_volumetric_speed": "4.2"}    # falla desde la base: 5*0.85
+    assert compute("mvs", 0, base, p) == {"filament_max_volumetric_speed": "4.3"}    # falla desde la base: 5*0.85 = 4.25
 
     p = step_params("pa", False, base)
     assert compute("pa", 0.035, base, p) == {"enable_pressure_advance": "1", "pressure_advance": "0.035"}
@@ -207,6 +207,24 @@ def check_compute():
     assert reading_range("retraction", pb) == (0, 26.4)
 
 
+def check_rounding():
+    """Redondeo decimal, mitad hacia arriba, sin errores de la representación binaria (auditoría B1)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    q = lambda x: str(x.quantize(Decimal("0.001"), ROUND_HALF_UP).normalize())     # noqa: E731
+    for milli in range(900, 1101):
+        f = Decimal(milli) / 1000
+        cur = {"filament_flow_ratio": str(f)}
+        for d in reading_choices("flow_yolo", {}):
+            assert Decimal(compute("flow_yolo", d, cur, {})["filament_flow_ratio"]) == Decimal(q(f + Decimal(str(d)))), (f, d)
+        for step in ("flow_pass1", "flow_pass2"):
+            for r in reading_choices(step, {}):
+                want = q(f * (100 + Decimal(str(r))) / 100)
+                assert Decimal(compute(step, r, cur, {})["filament_flow_ratio"]) == Decimal(want), (f, step, r)
+    assert compute("mvs", 0, {}, step_params("mvs", False, {})) == {"filament_max_volumetric_speed": "4.3"}   # 4.25
+    assert compute("mvs", 40, {}, step_params("mvs", False, {}, "ABS_ASA")) == {"filament_max_volumetric_speed": "21.3"}
+    assert fc.dround(2.675, 2) == 2.68 and fc.dround(Decimal("0.0005"), 3) == 0.001
+
+
 def check_tower():
     p = {"start": 0, "end": 0.3, "step": 0.1}
     assert tower_from_params(p) == ((0, 0), (1.4, 0.1), (2.4, 0.2), (3.4, 0.3), (4.4, 0.3))   # último: tope
@@ -215,34 +233,26 @@ def check_tower():
     assert [length_at(t, z) for z in (0, 1.39, 1.4, 3.5, 4.4)] == [0, 0, 0.1, 0.3, 0.3]
 
 
-# ponytail: fixture sintético con el formato de GCode.cpp:6853 (v2.5.4); cambiar por líneas
-# reales del spike en Orca. Capas de 0.2 mm, start 0, end 0.3, step 0.1.
-TOWER_GCODE = ["; HEADER_BLOCK_START", "G1 Z0.2"] + [
-    f"; Calib_Retraction_tower: Z_HEIGHT: {z:g}, length:{max(0, int(z - 0.4 + 1e-9)) * 0.1:g}\nG1 X10"
-    for z in (round(0.2 * i, 1) for i in range(1, 23))]
-
-
-def check_tower_gcode():
-    lines = "\n".join(TOWER_GCODE).splitlines(keepends=True)     # como al iterar un archivo
-    p = {"start": 0, "end": 0.3, "step": 0.1}
-    gcode = tower_from_gcode(lines)
-    assert gcode[:4] == tower_from_params(p)[:4]          # mismas secciones que la fórmula
-    # Orca no recorta en end: la capa de la cima (z = 4.4) imprime un paso más.
-    assert gcode[4:] == ((4.4, 0.4),) and length_at(gcode, 4.4) == 0.4
-    assert tower_from_gcode(lines[:-2])[-1] == (4.2, 0.3)   # cima sin sección nueva: marca la altura
-    assert tower_from_gcode(["G1 X0", "; otra cosa"]) == ()
-    assert tower_from_gcode(["; Calib_Retraction_tower: Z_HEIGHT: 0.2, length:0.5"]) == ((0, 0.5), (0.2, 0.5))   # una capa
-
-    # La sesión usa la torre impresa: el usuario tecleó paso 0.2 en vez de 0.1.
-    printed = tower_from_params({"start": 0, "end": 0.6, "step": 0.2})
-    s = Session(filament="PLA", slot=1, level="quick", bowden=False, base={}, steps=["retraction"])
-    assert tower_mismatch(printed, s.params()) and not tower_mismatch(tower_from_params(s.params()), s.params())
-    s.tower = printed
-    s = Session.from_json(s.to_json())                     # sobrevive a cerrar Orca
-    assert s.record(2.5) == {"filament_retraction_length": "0.4"}       # sin la torre: 0.2
+def check_old_tower():
+    """0.2.4 guardaba una torre leída del G-code; Orca 2.5.4 no deja leerlo, así que se descarta al cargar."""
     old = json.loads(Session(filament="PLA", slot=1, level="quick", bowden=False, base={}).to_json())
-    del old["tower"]
-    assert Session.from_json(json.dumps(old)).tower is None             # sesiones de 0.2.0
+    old["tower"] = [[0, 0], [1.4, 0.2]]
+    assert not hasattr(Session.from_json(json.dumps(old)), "tower")
+
+
+def check_heights():
+    """MVS hasta donde Orca corta la torre; avisos en la base, la cima y las fronteras de retracción (M1, M2)."""
+    mvs = step_params("mvs", False, {})
+    assert reading_range("mvs", mvs) == (0, 32)                              # (20 - 5 + 1) / 0.5
+    assert compute("mvs", 32, {}, mvs) == {"filament_max_volumetric_speed": "17.9"}  # 21 * 0.85
+    assert rejects(compute, "mvs", 32.5, {}, mvs)
+    assert reading_limit("mvs", 0, mvs) == "limit_mvs_low" and reading_limit("mvs", 0.5, mvs) is None
+    assert reading_limit("mvs", 32, mvs) == "limit_mvs"
+    ret = step_params("retraction", False, {})
+    assert reading_limit("retraction", 5.39, ret) == reading_limit("retraction", 5.41, ret) == "limit_retraction_edge"
+    assert reading_limit("retraction", 5.0, ret) is None and reading_limit("retraction", 0.04, ret) is None
+    assert reading_limit("retraction", 5.35, ret) == "limit_retraction_edge"             # justo a 0.05 mm
+    assert reading_limit("retraction", 21.4, ret) == "limit_retraction"
 
 
 def check_kinds():
@@ -262,7 +272,7 @@ def check_kinds():
 
 def check_ranges():
     base = {"nozzle_temperature": "220"}
-    for step, bad in [("pa", 0.09), ("flow_yolo", 0.06), ("flow_pass2", 1), ("temp", 250), ("retraction", -0.1), ("retraction", 30), ("mvs", 30.5)]:
+    for step, bad in [("pa", 0.09), ("flow_yolo", 0.06), ("flow_pass2", 1), ("temp", 250), ("retraction", -0.1), ("retraction", 30), ("mvs", 32.5)]:
         try:
             compute(step, bad, base, step_params(step, False, base))
         except ValueError:
@@ -298,9 +308,9 @@ def check_session():
     small.record(-0.02)                                                   # Δ 0.02 < 0.03: sin PA extra
     assert small.steps == LEVELS["standard"]
     t = Session(filament="PLA", slot=1, level="thorough", bowden=False, base={"filament_flow_ratio": "1.0"}, idx=3)
-    t.record(-10)                                                         # Δ 0.1 -> PA extra
-    t.idx += 1                                                            # salta ese PA
-    t.record(-9)                                                          # otro Δ grande: no repite
+    t.record(-10)                                                         # Δ 0.1, pero falta la pasada fina
+    assert t.steps.count("pa") == 1
+    t.record(-9)                                                          # al final del flujo: PA extra, una vez
     assert t.steps.count("pa") == 2, t.steps
 
     r = Session.from_json(s.to_json())
@@ -312,6 +322,216 @@ def check_session():
     old = json.loads(q.to_json())
     del old["calibrated"], old["guide"]                                   # session.json de 0.2.3
     assert Session.from_json(json.dumps(old)).calibrated == {}
+
+
+def check_pa_recheck():
+    """La PA se repite si el flujo FINAL se alejó 0.03 o más del flujo con el que se midió (auditoría M4)."""
+    def run(level, flow, *readings):
+        s = Session(filament="PLA", slot=1, level=level, bowden=False, base={"filament_flow_ratio": fmt(flow)},
+                    steps=["pa", *(["flow_yolo"] if level == "standard" else ["flow_pass1", "flow_pass2"]), "retraction"])
+        s.record(0.04)
+        for r in readings:
+            s.record(r)
+        return s.steps.count("pa") == 2
+
+    assert run("standard", 0.91, 0.03)                                    # 0.91 + 0.03 en binario da < 0.03
+    for milli in range(900, 1101):                                         # nunca depende de la representación binaria
+        assert run("standard", milli / 1000, 0.03) and run("standard", milli / 1000, -0.03), milli
+        assert not run("standard", milli / 1000, 0.02), milli
+    assert run("thorough", 0.5, -5, -5)                                    # 0.475 y 0.451: dos saltos chicos que suman
+    assert not run("thorough", 1.0, 10, -9)                                # 1.1 y luego 1.001: volvió al de la PA
+    s = Session(filament="PLA", slot=1, level="thorough", bowden=False, base={"filament_flow_ratio": "1"},
+                steps=["pa", "flow_pass1", "flow_pass2"])
+    s.record(0.04)
+    s.record(10)
+    assert s.steps == ["pa", "flow_pass1", "flow_pass2"]                   # la decisión espera a la pasada fina
+    s.record(0)
+    assert s.steps == ["pa", "flow_pass1", "flow_pass2", "pa"] and s.pa_flow == 1.0
+    q = Session(filament="PLA", slot=1, level="quick", bowden=False, base={"filament_flow_ratio": "1.0"})
+    q.record(0.04)
+    q.record(-0.05)
+    assert q.steps == LEVELS["quick"]                                      # Rápido no repite PA
+
+
+def check_wizard_adaptive_pa():
+    FAKE.reset()
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+    assert "caution" not in step
+    FAKE.preset("Conjure PLA Silk @K1").cfg["adaptive_pressure_advance"] = "1,0"
+    step, = talk({"action": "resume"})
+    assert step["caution"] == I18N["es"]["pa_adaptive"]                      # Orca ignoraría la PA fija
+
+
+def check_record_and_back():
+    """Cada lectura guarda su contexto; Atrás deshace el paso entero (auditoría A3)."""
+    s = Session(filament="PLA", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "0.98"},
+                steps=["flow_pass1", "flow_pass2"])
+    assert s.record(5) == {"filament_flow_ratio": "1.029"}
+    entry = s.readings[0]
+    assert {k: entry[k] for k in ("step", "reading", "extra", "before", "computed", "saved", "overrides")} == {
+        "step": "flow_pass1", "reading": 5, "extra": {}, "before": {"filament_flow_ratio": "0.98"},
+        "computed": {"filament_flow_ratio": "1.029"}, "saved": {"filament_flow_ratio": "1.029"}, "overrides": {}}
+    assert entry["params"]["method"] == "pass1" and "tower" not in entry["params"]
+    assert s.idx == len(s.readings) == 1
+    assert s.back() == {"filament_flow_ratio": "0.98"}                   # lo que hay que reescribir en Orca
+    assert (s.idx, s.readings, s.values, s.calibrated) == (0, [], {}, {})
+    assert [u["step"] for u in s.undone] == ["flow_pass1"] and "undo" not in s.undone[0]
+    assert s.record(5) == {"filament_flow_ratio": "1.029"}                # misma entrada, mismo resultado
+    s = Session.from_json(s.to_json())                                     # sobrevive a cerrar Orca
+    assert s.back() == {"filament_flow_ratio": "0.98"} and len(s.undone) == 2
+
+    k = Session(filament="PLA", slot=1, level="custom", bowden=False, base={"filament_shrink": "100"}, steps=["shrink"])
+    k.record(99)
+    k.back()
+    assert k.record(99) == {"filament_shrink": "99"}                       # no 98.01
+
+    # La PA insertada por un cambio grande de flujo se quita al deshacer ese paso.
+    t = Session(filament="PLA", slot=1, level="thorough", bowden=False, base={"filament_flow_ratio": "1.0"}, idx=4)
+    steps = list(t.steps)
+    t.record(-9)
+    assert t.steps != steps
+    t.back()
+    assert t.steps == steps and t.idx == 4 and not t.pa_rechecked
+
+    g = Session(filament="X", slot=1, level="problem", bowden=False, base={}, steps=["xy"])
+    g.record(9.6, None, {"outer": 20.3})
+    assert g.back() == {} and g.guide == {}                                # la guía no escribió nada
+
+    old = Session(filament="PLA", slot=1, level="quick", bowden=False, base={}, idx=1,
+                  readings=[{"step": "pa", "reading": 0.04}])              # sesión de 0.2.4
+    old = Session.from_json(old.to_json())
+    mixed = Session.from_json(old.to_json())
+    mixed.steps = ["pa", "flow_yolo"]
+    mixed.record(0.02)                                                       # lectura nueva tras una de 0.2.4
+    assert mixed.back() == {} and mixed.idx == 1 and mixed.readings == [{"step": "pa", "reading": 0.04}]
+    assert old.back() == {} and old.idx == 0                               # como antes: solo retrocede
+    assert old.back() == {} and old.idx == 0
+    legacy = json.loads(old.to_json())
+    del legacy["undone"]
+    assert Session.from_json(json.dumps(legacy)).undone == []
+
+
+def check_wizard_back():
+    """Atrás devuelve el perfil a como estaba antes del paso deshecho."""
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["flow"]},
+         {"action": "reading", "value": 5, "overrides": {}})
+    assert FAKE.commits[-1] == (1, {"filament_flow_ratio": "1.029,0.95"})
+    FAKE.commits = []
+    step, = talk({"action": "back"})
+    assert FAKE.commits == [(1, {"filament_flow_ratio": "0.98,0.95"})]
+    assert step["title"] == I18N["es"]["name_flow_pass1"]
+    FAKE.commits = []
+    talk({"action": "back"})                                               # ya en el primer paso: nada que deshacer
+    assert FAKE.commits == []
+
+
+def rejects(fn, *args):
+    try:
+        fn(*args)
+    except ValueError:
+        return True
+    return False
+
+
+def check_limits():
+    """Lo que se escribe respeta los límites de Orca (PrintConfig.cpp v2.5.4), con o sin edición (auditoría A5)."""
+    validate = fc.validate
+    assert validate({"filament_flow_ratio": "2", "pressure_advance": "0", "filament_shrink": "50", "nozzle_temperature": "0",
+                     "xy_hole_compensation": "-0.3", "filament_retraction_length": "nil"}) is None
+    for key, bad in (("filament_flow_ratio", "2.16"), ("filament_flow_ratio", "0"), ("filament_max_volumetric_speed", "0"),
+                     ("pressure_advance", "3"), ("pressure_advance", "-0.01"), ("filament_shrink", "200"),
+                     ("nozzle_temperature", "1501"), ("hot_plate_temp", "301"), ("filament_retraction_speed", "0"),
+                     ("filament_retraction_length", "-1"), ("filament_flow_ratio", "nan"), ("xy_hole_compensation", "inf"),
+                     ("filament_flow_ratio", "x")):
+        assert rejects(validate, {key: bad}), (key, bad)
+    s = Session(filament="PLA", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1.8"}, steps=["flow_pass1"])
+    assert rejects(s.record, 20) and s.idx == 0 and s.readings == []        # 2.16 > 2: no registra nada
+    s = Session(filament="PLA", slot=1, level="quick", bowden=False, base={}, steps=["pa"])
+    assert rejects(s.record, 0.04, {"pressure_advance": 3}) and s.idx == 0
+    assert rejects(s.record, 0.003)                                          # no es un patrón impreso (pasos de 0.005)
+    assert s.record(0.035) == {"enable_pressure_advance": "1", "pressure_advance": "0.035"}
+    m = Session(filament="PLA", slot=1, level="quick", bowden=False, base={}, steps=["mvs"])
+    assert rejects(m.record, 20, {"filament_max_volumetric_speed": 0})
+
+    # La contracción que satura avisa: queda error residual.
+    p = step_params("shrink", False, {})
+    assert reading_limit("shrink", 120, {**p}, {"filament_shrink": "150"}) == "limit_shrink"
+    assert reading_limit("shrink", 99, {**p}, {"filament_shrink": "100"}) is None
+    assert compute("shrink", 120, {"filament_shrink": "150"}, p) == {"filament_shrink": "150"}
+
+    # Valores ilegibles se tratan como ausentes, no como 0.
+    preset = FakePreset("x", {"filament_flow_ratio": "nil", "nozzle_temperature": "abc"})
+    assert filament_base(preset, 0, FakePreset("p", {}), ["filament_flow_ratio", "nozzle_temperature"]) == {}
+    assert compute("flow_yolo", 0.02, {}, {}) == {"filament_flow_ratio": "1.02"}
+    t = step_params("temp", False, {"nozzle_temperature": "0"}, "OTHER")
+    assert (t["start"], t["end"]) == (230, 190)                              # 0 explícito: como sin dato (210)
+    t = step_params("temp", False, {}, "OTHER")
+    assert (t["start"], t["end"]) == (230, 190)                              # sin la clave: 210
+    shrink = step_params("shrink", False, {})
+    assert reading_limit("shrink", 100, shrink, {"filament_shrink": "150"}) is None      # justo en el tope
+    assert reading_limit("shrink", 80, shrink, {"filament_shrink": "62.5"}) is None      # justo en el mínimo (50)
+
+    # La página recibe los límites de cada campo editable.
+    fields = fc.editable_fields({"pressure_advance": "0.04", "xy_hole_compensation": "0.1"}, I18N["es"])
+    assert [f[4:] for f in fields] == [[0, 2], [None, None]]
+
+
+def check_wizard_stale_edits():
+    """Una edición hecha sobre una vista previa o una base vieja no se impone (auditoría A2)."""
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["flow"]})
+    pv, = talk({"action": "preview", "value": 5, "seq": 7})
+    assert pv["seq"] == 7                                                   # la página descarta las respuestas viejas
+    assert pv["formula"] == "0.98 × (100 + 5) / 100 = 1.029 " + I18N["es"]["pass2_range"].format(lo="0.936", hi="1.029")
+    talk({"action": "reading", "value": 5, "overrides": {}})                # 0.98 -> 1.029
+    _discard("filament_flow_ratio", "0.98,0.95")                           # Orca descartó el cambio
+    pass2 = {"action": "reading", "value": -3, "overrides": {"filament_flow_ratio": 0.998}}
+    FAKE.commits = []
+    talk({**pass2, "drift": "current"})                                     # sigue con 0.98: la edición sobre 1.029 se va
+    assert FAKE.commits == [(1, {"filament_flow_ratio": "0.951,0.95"})], FAKE.commits
+
+
+def check_wizard_base():
+    """La lectura se calcula con la base con la que se imprimió la prueba (auditoría A4)."""
+    es = I18N["es"]
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})
+    FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "1,0.95"   # el usuario cambió el flujo en Orca
+    yolo = {"action": "reading", "value": 0.03, "overrides": {}}
+    d, = talk(yolo)
+    assert d["screen"] == "drift" and d["rows"] == [[es["k_filament_flow_ratio"], "1", "0.98", ""]]
+    FAKE.commits = []
+    talk({**yolo, "drift": "current"})                                      # se imprimió con 1.00
+    assert FAKE.commits == [(1, {"filament_flow_ratio": "1.03,0.95"})]
+    talk({"action": "restore"})
+    assert FAKE.commits[-1][1]["filament_flow_ratio"] == "1,0.95"           # restaurar respeta el cambio del usuario
+
+    # Antes de generar la prueba también se revisa.
+    host = sys.modules["orca"].host
+    host.tools = types.SimpleNamespace(call=lambda name, args: {"status": "ok"})
+    try:
+        FAKE.reset()
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
+        FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "1,0.95"
+        assert talk({"action": "launch"})[0]["screen"] == "drift"
+        assert talk({"action": "launch", "drift": "current"})[0]["notice"] == es["auto_ready"]
+    finally:
+        del host.tools
+
+    # Orca genera YOLO y MVS con la columna 0 del flujo (Plater.cpp 17279 y 17788, v2.5.4).
+    assert compute("flow_yolo", 0.03, {"filament_flow_ratio": "0.98"}, {"flow0": 0.95}) == {"filament_flow_ratio": "1.011"}
+    p = step_params("mvs", False, {})
+    assert compute("mvs", 20, {"filament_flow_ratio": "0.98"}, {**p, "flow0": 0.95}) == {"filament_max_volumetric_speed": "13.2"}
+    assert compute("mvs", 20, {"filament_flow_ratio": "0.98"}, p) == {"filament_max_volumetric_speed": "12.8"}
+    FAKE.reset()
+    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'   # columna 1: flujo 0.95, columna 0: 0.98
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})
+    FAKE.commits = []
+    talk({"action": "reading", "value": 0.03, "overrides": {}})
+    assert FAKE.commits == [(1, {"filament_flow_ratio": "0.98,0.979"})]       # 0.95 * (0.98 + 0.03) / 0.98
 
 
 def check_redact():
@@ -372,7 +592,6 @@ def check_wizard_drift():
     FAKE.reset()
     talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "standard"},
          {"action": "reading", "value": 215, "overrides": {}})
-    ok = [*FAKE.commits]
     assert talk({"action": "reading", "value": 20, "overrides": {}})[0]["title"] == es["name_pa"]   # nada descartado
     talk({"action": "back"})
     _discard()
@@ -381,10 +600,10 @@ def check_wizard_drift():
     d, = talk(mvs)
     assert d["screen"] == "drift" and FAKE.commits == []                 # no registra ni escribe nada
     assert d["rows"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
-                         [es["k_nozzle_temperature_initial_layer"], "225 °C", "215 °C", es["name_temp"]]]
+                         [es["k_nozzle_temperature_initial_layer"], "225 °C", "220 °C", es["name_temp"]]]
     assert d["pending"] == mvs
     step, = talk({**mvs, "drift": "session"})
-    assert FAKE.commits[0] == (1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "215,230"})
+    assert FAKE.commits[0] == (1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "220,230"})
     assert "filament_max_volumetric_speed" in FAKE.commits[1][1] and step["title"] == es["name_pa"]
 
     _discard()
@@ -396,10 +615,10 @@ def check_wizard_drift():
     assert summary["screen"] == "summary"
     assert summary["rows"][0] == [es["k_nozzle_temperature"], "220 °C", "220 °C"]           # la sesión adoptó el valor de Orca
     assert summary["unused"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
-                                 [es["k_nozzle_temperature_initial_layer"], "225 °C", "215 °C", es["name_temp"]]]
+                                 [es["k_nozzle_temperature_initial_layer"], "225 °C", "220 °C", es["name_temp"]]]
     FAKE.commits = []
     summary, = talk({"action": "use_calibrated"})
-    assert FAKE.commits == [(1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "215,230"})]
+    assert FAKE.commits == [(1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "220,230"})]
     assert summary["screen"] == "summary" and summary["unused"] == []
 
     _discard()                                                             # descartado justo antes de guardar
@@ -449,7 +668,7 @@ def check_bed():
     assert step_params("bed", False, {"hot_plate_temp": "80"}, "PETG")["plates"]["textured"] == 0     # sin la clave: 0
     petg = step_params("bed", False, {"hot_plate_temp": "90", "textured_plate_temp": "0"}, "PETG")
     assert reading_range("bed", petg) == (70, 90)                                     # la placa en 0 no abre el rango
-    assert reading_range("bed", step_params("bed", False, {}, "PLA")) == (45, 0)        # ninguna admitida: vacío
+    assert reading_range("bed", step_params("bed", False, {}, "PLA")) == (0, 0)         # ninguna admitida
     assert compute("bed", 60, {"hot_plate_temp": "65"}, smooth) == {"hot_plate_temp": "60",
                                                                     "hot_plate_temp_initial_layer": "60"}  # sin capa inicial
     assert plate_view("smooth", 1, 45, I18N["en"])["unsupported"] is False
@@ -464,6 +683,62 @@ def check_bed():
         raise AssertionError((value, params))
 
 
+def check_bed_floor():
+    """La cama en el mínimo del material no bloquea el paso, y la primera capa no baja de él (auditoría M3)."""
+    low = step_params("bed", False, {"hot_plate_temp": "40", "hot_plate_temp_initial_layer": "45"}, "PLA")
+    assert reading_range("bed", {**low, "plate": "smooth"}) == (40, 40)           # PLA a 40: solo dejarla como está
+    assert plate_view("smooth", 40, 45, I18N["en"])["at_floor"] is True
+    assert plate_view("smooth", 45, 45, I18N["en"])["at_floor"] is True
+    assert plate_view("smooth", 60, 45, I18N["en"])["at_floor"] is False
+    assert plate_view("smooth", 0, 45, I18N["en"])["at_floor"] is False             # no admitida: otro aviso
+    assert plate_view("smooth", 1, 45, I18N["en"])["at_floor"] is True
+    at45 = step_params("bed", False, {"hot_plate_temp": "45"}, "PLA")
+    assert reading_range("bed", {**at45, "plate": "smooth"}) == (45, 45)
+    cur = {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "50"}
+    p = {**step_params("bed", False, cur, "PLA"), "plate": "smooth"}
+    assert compute("bed", 45, cur, p) == {"hot_plate_temp": "45", "hot_plate_temp_initial_layer": "45"}   # no 35
+    zero = {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "0"}
+    assert compute("bed", 55, zero, {**step_params("bed", False, zero, "PLA"), "plate": "smooth"})["hot_plate_temp_initial_layer"] == "0"
+
+
+def check_temp_offset():
+    """La primera capa conserva su diferencia con las demás capas (decisión 5.2)."""
+    p = step_params("temp", False, {})
+    def temp(cur, t):
+        out = compute("temp", t, cur, p)
+        return out["nozzle_temperature"], out["nozzle_temperature_initial_layer"]
+    assert temp({"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "225"}, 210) == ("210", "220")
+    assert temp({"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "215"}, 210) == ("210", "210")
+    assert temp({"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "205"}, 220) == ("220", "210")
+    assert temp({"nozzle_temperature": "215"}, 210) == ("210", "210")                 # sin primera capa
+
+
+def check_formula():
+    """La fórmula con los números de la lectura; sale del mismo cálculo que el valor (B1)."""
+    es = I18N["es"]
+    def run(step, reading, base, extra=None, kind="PLA", bowden=False):
+        s = Session(filament="X", slot=1, level="custom", bowden=bowden, base=base, kind=kind, steps=[step])
+        s.record(reading, None, extra)
+        return fc.formula_text(s.readings[0], es)
+    assert run("flow_pass1", 5, {"filament_flow_ratio": "0.98"}) == "0.98 × (100 + 5) / 100 = 1.029"
+    assert run("flow_pass2", -3, {"filament_flow_ratio": "1.029"}) == "1.029 × (100 − 3) / 100 = 0.998"
+    assert run("flow_yolo", 0.03, {"filament_flow_ratio": "0.98"}) == "0.98 + 0.03 = 1.01"
+    assert run("flow_yolo", 0.03, {"filament_flow_ratio": "0.95"}, {"flow0": 0.98}) == "0.95 + 0.03 × 0.95 / 0.98 = 0.979"
+    assert run("mvs", 15, {}) == "(5 + 15 × 0.5) × 0.85 = 10.6 mm³/s"
+    assert run("retraction", 5.6, {}) == "0 + floor(5.6 − 0.4) × 0.1 = 0.5 mm"
+    assert run("shrink", 99, {"filament_shrink": "98"}) == "98 % × 99 / 100 = 97.02 %"
+    assert run("temp", 210, {"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "225"}) == \
+        f"{es['k_nozzle_temperature_initial_layer']}: 210 + (225 − 215) = 220 °C"
+    assert run("bed", 55, {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "65"}, {"plate": "smooth"}) == \
+        f"{es['k_hot_plate_temp_initial_layer']}: 55 + (65 − 60) = 60 °C"
+    assert run("xy", 9.6, {}, {"outer": 20.3, "cur_hole": 0.05}) == \
+        "0 + (20 − 20.3) / 2 = -0.15 mm · 0.05 + (10 − 9.6) / 2 = 0.25 mm"
+    assert run("pa", 0.04, {}) == ""                                                   # se transcribe tal cual
+    assert run("flow_pass2", 0, {"filament_flow_ratio": "1"}) == "1 × (100 + 0) / 100 = 1"
+    assert run("xy", 9.6, {}, {"outer": 20}) == "0 + (20 − 20) / 2 = 0 mm · 0 + (10 − 9.6) / 2 = 0.2 mm"
+    assert fc.formula_text({"step": "flow_pass1", "reading": 5}, es) == ""             # lectura de 0.2.4: sin datos
+
+
 def check_wizard_bed():
     es = I18N["es"]
     FAKE.reset()
@@ -475,7 +750,7 @@ def check_wizard_bed():
     assert step["plate"] == "textured"                                                # la de la barra de Orca
     plates = {p["id"]: p for p in step["plates"]}
     assert plates["smooth"] == {"id": "smooth", "label": es["plate_smooth"], "current": 65.0, "min": 45, "max": 65,
-                                "suggest": 60, "unsupported": False}
+                                "suggest": 60, "unsupported": False, "at_floor": False}
     assert plates["textured"]["unsupported"] is True
     preview, = talk({"action": "preview", "value": 60, "extra": {"plate": "smooth"}})
     assert [f[0] for f in preview["fields"]] == ["hot_plate_temp", "hot_plate_temp_initial_layer"]
@@ -521,6 +796,18 @@ def check_xy():
     assert s.guide == {"xy_contour_compensation": "-0.15", "xy_hole_compensation": "0.25"}
 
 
+def check_xy_axes():
+    """El exterior se mide en X y en Y: se usa el promedio y se avisa si difieren (auditoría 5.10)."""
+    both = {"outer_x": 19.8, "outer_y": 20.2}
+    assert compute("xy", 10, {}, both) == compute("xy", 10, {}, {"outer": 20})
+    assert reading_limit("xy", 10, both) == "limit_xy_axes"
+    assert reading_limit("xy", 10, {"outer_x": 20.05, "outer_y": 20.1}) is None
+    assert reading_limit("xy", 10, {"outer_x": 20.0, "outer_y": 20.1}) is None             # justo 0.1 mm
+    assert compute("xy", 10, {}, {"outer_x": 18, "outer_y": 22}) == compute("xy", 10, {}, {"outer": 20})   # bordes
+    assert reading_limit("xy", 10, {"outer": 20.3}) is None
+    assert rejects(compute, "xy", 10, {}, {"outer_x": 17, "outer_y": 23})          # el promedio da 20, pero cada eje se valida
+
+
 def check_wizard_xy():
     es = I18N["es"]
     FAKE.reset()
@@ -546,6 +833,19 @@ def check_wizard_xy():
     assert step["process"] == {"xy_contour_compensation": 0.0, "xy_hole_compensation": 0.0}
     FAKE.process = None                                                                # sin preset de proceso
     assert talk({"action": "resume"})[0]["process"] == {"xy_contour_compensation": 0.0, "xy_hole_compensation": 0.0}
+
+
+def check_wizard_xy_signs():
+    """Las cuatro combinaciones de signo llegan al resumen; la página reenvía la guía tal cual (auditoría A1)."""
+    for outer, hole in ((20.2, 10.2), (19.8, 9.8), (20.2, 9.8), (19.8, 10.2)):
+        FAKE.reset()
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["holes"]},
+             {"action": "reading", "value": 99, "overrides": {}})
+        pv, = talk({"action": "preview", "value": hole, "extra": {"outer": outer}})
+        guide = {f[0]: f[2] for f in pv["fields"]}
+        FAKE.commits = []
+        summary, = talk({"action": "reading", "value": hole, "overrides": guide, "extra": {"outer": outer}})
+        assert summary["screen"] == "summary" and FAKE.commits == [], (outer, hole, summary)
 
 
 def check_extras():
@@ -645,12 +945,8 @@ def check_overrides():
     assert apply_overrides(r, {"pressure_advance": 1}) == r            # clave ajena: se ignora
     assert apply_overrides({"filament_retraction_length": "0.4"}, {"filament_retraction_length": 0}) == \
         {"filament_retraction_length": "0"}                              # 0 es un valor válido
-    for bad in ({"nozzle_temperature": -1}, {"nozzle_temperature": "x"}):
-        try:
-            apply_overrides(r, bad)
-        except ValueError:
-            continue
-        raise AssertionError(bad)
+    assert rejects(apply_overrides, r, {"nozzle_temperature": "x"})
+    assert rejects(fc.validate, apply_overrides(r, {"nozzle_temperature": -1}))       # el límite lo pone validate
     s = Session(filament="X", slot=1, level="standard", bowden=False, base={"filament_flow_ratio": "1"})
     s.record(215, {"nozzle_temperature_initial_layer": 225})
     assert s.values["nozzle_temperature"] == "215" and s.values["nozzle_temperature_initial_layer"] == "225"
@@ -697,8 +993,9 @@ def check_custom():
     s = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "1"},
                 steps=custom_steps(["pa", "flow"]))
     s.record(0.04)
-    s.record(-20)                                       # con PA elegida: se vuelve a revisar
-    assert s.steps == ["pa", "flow_pass1", "pa", "flow_pass2"]
+    s.record(-20)
+    s.record(0)                                         # con PA elegida: se vuelve a revisar al final del flujo
+    assert s.steps == ["pa", "flow_pass1", "flow_pass2", "pa"]
 
 
 def check_wizard_custom():
@@ -863,7 +1160,7 @@ def check_wizard_flow():
     step, ok_preview, bad_preview, after = posts
     assert step["screen"] == "step" and step["title"] == I18N["es"]["name_pa"] and step["can_launch"] is False  # sin tools
     assert "PETG" in step["notice"]
-    assert ok_preview == {"screen": "preview", "fields": [["pressure_advance", I18N["es"]["k_pressure_advance"], "0.04", ""]]}
+    assert ok_preview == {"screen": "preview", "fields": [["pressure_advance", I18N["es"]["k_pressure_advance"], "0.04", "", 0, 2]], "formula": ""}
     assert bad_preview == {"screen": "preview", "fields": []}       # fuera de rango: sin campos
     assert FAKE.commits == [(1, {"enable_pressure_advance": "1", "pressure_advance": "0.04"})]
     assert after["title"] == I18N["es"]["name_flow_yolo"] and after["error"] is False
@@ -883,8 +1180,9 @@ def check_wizard_flow():
     assert basic["filament_vendor"][3] == "Generic" and basic["default_filament_colour"][3] == ""  # sin color
     assert basic["filament_cost"][3] == "" and basic["filament_shrink"][4:] == ["%", 50, 150]
     assert "PETG" in summary["types"] and summary["vendors"] == ["Conjure", "Generic"]
-    assert [r[0] for r in summary["rows"]] == [I18N["es"]["k_pressure_advance"], I18N["es"]["k_filament_flow_ratio"]]
-    assert summary["rows"][1] == [I18N["es"]["k_filament_flow_ratio"], "1", "0.98"]
+    assert [r[0] for r in summary["rows"]] == [I18N["es"]["k_enable_pressure_advance"], I18N["es"]["k_pressure_advance"],
+                                               I18N["es"]["k_filament_flow_ratio"]]
+    assert summary["rows"][2] == [I18N["es"]["k_filament_flow_ratio"], "1", "0.98"]
 
     FAKE.commits = []
     form = {r[0]: r[3] for r in summary["basic"]}
@@ -945,7 +1243,7 @@ def check_wizard_variants():
     base = json.loads(own_session().read_text())["base"]
     assert (base["nozzle_temperature"], base["filament_flow_ratio"]) == ("225", "0.95"), base
     talk({"action": "reading", "value": 215, "overrides": {}})
-    assert FAKE.commits == [(1, {"nozzle_temperature": "220,215", "nozzle_temperature_initial_layer": "225,215"})]
+    assert FAKE.commits == [(1, {"nozzle_temperature": "220,215", "nozzle_temperature_initial_layer": "225,220"})]
     # Dos boquillas con variantes distintas: no se sabe cuál cambiar -> error, nada escrito.
     FAKE.reset()
     FAKE.printer.cfg["printer_extruder_variant"] = TWO_VARIANTS
@@ -996,7 +1294,8 @@ def check_try_lock():
     finally:
         fc.os.stat = real_stat
     FAKE.reset()                                                             # carpeta nueva: bloqueo nuevo
-    tries, real_lock = iter([None, "bloqueado"]), fc.try_lock
+    # Después de los dos intentos, _adopt también pide bloqueos: ninguno libre.
+    tries, real_lock = itertools.chain([None, "bloqueado"], itertools.repeat(None)), fc.try_lock
     fc.try_lock = lambda path: next(tries)                                   # se lo borraron al crearlo
     try:
         talk({"action": "ready"})
@@ -1089,7 +1388,7 @@ def check_example_limit():
                 assert fmt(p["start"]) in ex and fmt(p["step"]) in ex and fmt(h) in ex
             hi = reading_range(s.step, p)[1]
             assert reading_limit(s.step, hi, p) == f"limit_{s.step}"
-            assert reading_limit(s.step, hi - 1.01, p) is None                 # una sección/unidad abajo
+            assert reading_limit(s.step, hi - 1.5, p) is None                  # dentro de la sección anterior
     assert reading_limit("pa", 0.1, step_params("pa", False, {})) is None
     pa = step_view(Session(filament="X", slot=1, level="quick", bowden=False, base={}), I18N["en"])
     assert pa["example"] == ""                                              # sin ejemplo fuera de los pasos de altura
@@ -1114,6 +1413,32 @@ def check_wizard_restore():
     talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"})
     FAKE.commits = []
     assert screens(talk({"action": "restore"})) == ["start"] and FAKE.commits == []  # nada aplicado: nada que restaurar
+
+
+def check_wizard_history():
+    """El historial guarda lo que de verdad se escribió, con las lecturas que lo explican (auditoría M5)."""
+    FAKE.reset()
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "problem", "symptoms": ["size"]})
+    summary, = talk({"action": "reading", "value": 99, "overrides": {}})
+    assert summary["screen"] == "summary"
+    form = {r[0]: r[3] for r in summary["basic"]}
+    assert form["filament_shrink"] == "99"
+    talk({"action": "finish", "name": "PLA", "basic": {**form, "filament_shrink": "98"}})   # editada en el resumen
+    entry = json.loads(Path(FAKE.storage, "history.json").read_text())[0]
+    assert entry["values"]["filament_shrink"] == "98%"
+    assert [r["step"] for r in entry["readings"]] == ["shrink"] and "undo" not in entry["readings"][0]
+    assert entry["guide"] == {}
+
+
+def check_wizard_restore_missing():
+    """Restaurar avisa de lo que no tiene valor original, en vez de callarlo."""
+    FAKE.reset()
+    talk({"action": "start", "filament": "Generic PETG @K1", "level": "quick"},
+         {"action": "reading", "value": 0.04, "overrides": {}})                # PETG no tenía PA en el perfil
+    start, = talk({"action": "restore"})
+    es = I18N["es"]
+    assert start["notice"] == es["restore_missing"].format(
+        keys=", ".join([es["k_enable_pressure_advance"], es["k_pressure_advance"]]))
 
 
 def check_filament_base():
@@ -1152,7 +1477,7 @@ def check_wizard_retraction_speed():
     assert (base["filament_retraction_length"], base["filament_retraction_speed"], base["retraction_speed"]) == ("nil", "nil", "35")
     pv, = talk({"action": "preview", "value": 3.6})
     assert [f[0] for f in pv["fields"]] == ["filament_retraction_length", "filament_retraction_speed"]
-    assert pv["fields"][1][2:] == ["35", "mm/s"]                          # nil: se muestra el de la impresora
+    assert pv["fields"][1][2:4] == ["35", "mm/s"]                          # nil: se muestra el de la impresora
     summary, = talk({"action": "reading", "value": 3.6, "overrides": {}})
     assert list(FAKE.commits[0][1]) == ["filament_retraction_length"]    # sin editar: la velocidad no se escribe
     assert cfg["filament_retraction_speed"] == "nil,40"
@@ -1244,20 +1569,34 @@ def check_wizard_auto():
 
 if __name__ == "__main__":
     check_compute()
+    check_rounding()
     check_tower()
-    check_tower_gcode()
+    check_old_tower()
+    check_heights()
     check_kinds()
     check_ranges()
     check_session()
+    check_pa_recheck()
+    check_wizard_adaptive_pa()
+    check_record_and_back()
+    check_limits()
+    check_wizard_back()
+    check_wizard_stale_edits()
+    check_wizard_base()
     check_redact()
     check_diagnostic()
     check_wizard_diagnostic()
     check_drift()
     check_wizard_drift()
     check_bed()
+    check_bed_floor()
+    check_temp_offset()
+    check_formula()
     check_wizard_bed()
     check_xy()
+    check_xy_axes()
     check_wizard_xy()
+    check_wizard_xy_signs()
     check_extras()
     check_basic_display()
     check_views()
@@ -1282,6 +1621,8 @@ if __name__ == "__main__":
     check_wizard_auto()
     check_wizard_problem()
     check_wizard_restore()
+    check_wizard_history()
+    check_wizard_restore_missing()
     check_wizard_dock()
     check_example_limit()
     check_wizard_retraction_speed()

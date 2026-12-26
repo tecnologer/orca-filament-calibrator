@@ -1,28 +1,52 @@
 # Changelog
 
-Each `## <version>` section becomes the notes of that release on GitHub and the changelog on the OrcaCloud plugin hub.
+Each "## <version>" section becomes the notes of that release on GitHub and the changelog on the OrcaCloud plugin hub.
+
+Orca shows the changelog as plain text, so write it without Markdown emphasis or code marks: no asterisks, no backticks. Start a line with "Fix:" for a fix and keep "- " for each item. The section must stay under 4000 characters, because the plugin hub cuts it there.
+
+## 0.2.5
+
+Fixes from a review of the formulas and of how each result is applied.
+
+- Fix: a negative hole or contour compensation (part too big) blocked the step. It now reaches the summary. The guide values can no longer be edited, since you copy them by hand.
+- Fix: confirming a reading right after changing it could save the values of the previous preview. Now only the fields you edit by hand are sent, and a late preview is ignored.
+- Fix: Back only moved to the previous step, so repeating a reading applied the correction twice (for example 0.98, then 1.029, then 1.08). It now undoes the step, also in the profile.
+- Fix: values are checked against Orca's limits before they are written, whether they were computed or edited by hand (for example flow ratio up to 2). A reading that is not a printed block is rejected. An unreadable value in the profile counts as missing, not as 0.
+- Fix: the check for discarded values now covers every setting the wizard uses, including ones changed in Orca before the step. It also runs before generating a test. If you keep the current values, Restore keeps a change you made yourself.
+- Fix: on printers with more than one nozzle variant, YOLO flow and max volumetric speed now account for Orca building those tests with the first variant's flow ratio.
+- Fix: max volumetric speed accepts heights up to where Orca cuts the tower. It warns when the test failed from the base and when it never failed.
+- Fix: pressure advance is repeated by comparing the final flow ratio with the one it was measured with, in thousandths, so 0.91 to 0.94 counts the same as 0.98 to 1.01. The step warns when adaptive pressure advance is on.
+- Fix: a PEI plate already at the material minimum no longer blocks the bed step, and the first layer no longer drops below that minimum.
+- Fix: rounding is decimal, half up, so 4.25 becomes 4.3.
+- Temperature: the first layer keeps its difference from the other layers (new first layer = chosen + current first layer - current other layers) instead of copying the chosen temperature.
+- Formulas: “Will save” shows the formula with your numbers. After the coarse flow pass, it also shows the range the fine pass will test.
+- Warnings: a retraction reading close to a section change, strings up to the top of the tower, and part size capped at 50 or 150%.
+- Holes and contours: the outer width is measured in X and in Y. The average is used, with a warning when they differ by more than 0.1 mm.
+- History: saves what was actually written, including values edited in the summary, with the readings that explain it. The summary also shows whether pressure advance was turned on.
+- Restore: says which settings could not be restored because they had no original value.
+- Removed the retraction tower reader for G-code, which nothing used: Orca 2.5.4 does not let plugins read the sliced G-code.
 
 ## 0.2.4
 
-- **Fix:** with two Orca instances open, the second one offered to resume the first one's calibration, and starting from scratch erased it. Each instance now keeps its own calibration. A calibration left by an instance that was closed is offered to the next one that opens.
-- **Custom level:** pick which of the Thorough tests to run: temperature, max volumetric speed, pressure advance, 2-pass flow ratio or retraction. They all start ticked and run in the usual order. If flow ratio changes a lot, pressure advance is repeated only when you picked it.
-- **Part sticks too hard to the PEI plate:** a new *I have a problem* symptom. It lowers the bed temperature of the filament for the plate you use, smooth or textured PEI. The plate selected in Orca comes pre-selected (otherwise the one you picked last time). The first layer drops by the same amount, with a per-material minimum, and the step says when the filament does not support that plate. It also covers what to try first: letting the plate cool, glue stick with PETG or TPU on smooth PEI, and the Z offset.
-- **Holes too small or parts that do not fit:** a new symptom that runs *Part size* and then a guide step. You build a cube with a hole in Orca (no download), measure it, and the wizard shows the X-Y hole and contour compensation to enter in the process profile. It changes no profile.
-- **Discarded values:** if Orca discarded the applied values when a test created a new project, the wizard now notices at the next reading and before saving. It shows the current values next to the calibrated ones and lets you pick. The calibrated values stay in the session until you start from scratch, and the summary offers them again.
-- **Copy diagnostics:** copies versions, printer, filament and session to paste into a bug report. Print hosts, passwords, API keys and tokens are left out, and nothing is sent anywhere.
+- Fix: with two Orca instances open, the second one offered to resume the first one's calibration, and starting from scratch erased it. Each instance now keeps its own calibration. A calibration left by an instance that was closed is offered to the next one that opens.
+- Custom level: pick which of the Thorough tests to run: temperature, max volumetric speed, pressure advance, 2-pass flow ratio or retraction. They all start ticked and run in the usual order. If flow ratio changes a lot, pressure advance is repeated only when you picked it.
+- Part sticks too hard to the PEI plate: a new “I have a problem” symptom. It lowers the bed temperature of the filament for the plate you use, smooth or textured PEI. The plate selected in Orca comes pre-selected (otherwise the one you picked last time). The first layer drops by the same amount, with a per-material minimum, and the step says when the filament does not support that plate. It also covers what to try first: letting the plate cool, glue stick with PETG or TPU on smooth PEI, and the Z offset.
+- Holes too small or parts that do not fit: a new symptom that runs “Part size” and then a guide step. You build a cube with a hole in Orca (no download), measure it, and the wizard shows the X-Y hole and contour compensation to enter in the process profile. It changes no profile.
+- Discarded values: if Orca discarded the applied values when a test created a new project, the wizard now notices at the next reading and before saving. It shows the current values next to the calibrated ones and lets you pick. The calibrated values stay in the session until you start from scratch, and the summary offers them again.
+- Copy diagnostics: copies versions, printer, filament and session to paste into a bug report. Print hosts, passwords, API keys and tokens are left out, and nothing is sent anywhere.
 
 ## 0.2.3
 
-- **Fix:** the brand and filament lists now follow the filaments you activate or hide in Orca. Before, they kept the list from when the tab first opened. The start screen reloads the list when you come back to it, and keeps your own pick if it is still there.
-- **Retraction speed (optional):** the retraction step now shows the current retraction speed under *Will save*. If the filament has none, it shows the printer's. It is only written if you change it, to the active nozzle variant. Orca's tower does not test speed, so change it only if you already know which value to use.
-- **Fix:** a retraction length that the filament left to the printer is now kept that way. Before, the wizard read it as 0 mm, so *Restore original values* could write a retraction of 0. It now restores the empty value, and the summary shows “printer value”.
+- Fix: the brand and filament lists now follow the filaments you activate or hide in Orca. Before, they kept the list from when the tab first opened. The start screen reloads the list when you come back to it, and keeps your own pick if it is still there.
+- Retraction speed (optional): the retraction step now shows the current retraction speed under “Will save”. If the filament has none, it shows the printer's. It is only written if you change it, to the active nozzle variant. Orca's tower does not test speed, so change it only if you already know which value to use.
+- Fix: a retraction length that the filament left to the printer is now kept that way. Before, the wizard read it as 0 mm, so “Restore original values” could write a retraction of 0. It now restores the empty value, and the summary shows “printer value”.
 
 ## 0.2.2
 
-- **Worked example:** in the max flow and retraction steps, *How to pick* now ends with an example built from that step's real values, such as "with start 0 mm and step 0.1 mm, measuring 3.6 mm saves 0.3 mm". The number comes from the same formula the wizard saves with.
-- **Limit warning:** when the reading lands at the end of the range, *Will save* shows an orange note. If the whole retraction tower strings, dry the filament, lower the temperature or check for oozing before making retraction longer. If max flow never failed, the real value may be higher: repeat with a higher range. You can still save.
-- **Accessibility:**
-  - A value you edit under *Will save* now says what is wrong, not only turns red.
+- Worked example: in the max flow and retraction steps, “How to pick” now ends with an example built from that step's real values, such as "with start 0 mm and step 0.1 mm, measuring 3.6 mm saves 0.3 mm". The number comes from the same formula the wizard saves with.
+- Limit warning: when the reading lands at the end of the range, “Will save” shows an orange note. If the whole retraction tower strings, dry the filament, lower the temperature or check for oozing before making retraction longer. If max flow never failed, the real value may be higher: repeat with a higher range. You can still save.
+- Accessibility:
+  - A value you edit under “Will save” now says what is wrong, not only turns red.
   - Error text and warning borders keep their contrast in light and dark themes.
   - Escape closes the cancel confirmation and returns focus to where you were.
   - Screen readers now announce "Applied …" notices.
@@ -31,19 +55,19 @@ Each `## <version>` section becomes the notes of that release on GitHub and the 
 
 ## 0.2.1
 
-- **Next to Prepare:** Orca's calibration dialog opens in Prepare and blocks the rest of the window. *Open next to Prepare*, on the start screen and on every step, shows the wizard as a panel beside the 3D view, so the values stay in sight while you fill in the dialog. Move it, resize it or float it; Orca remembers where you left it. The tab and the panel show the same thing, and you can answer from either.
-- On Orca builds with host tools (currently master), *Open next to Prepare* also switches to the Prepare tab.
+- Next to Prepare: Orca's calibration dialog opens in Prepare and blocks the rest of the window. “Open next to Prepare”, on the start screen and on every step, shows the wizard as a panel beside the 3D view, so the values stay in sight while you fill in the dialog. Move it, resize it or float it; Orca remembers where you left it. The tab and the panel show the same thing, and you can answer from either.
+- On Orca builds with host tools (currently master), “Open next to Prepare” also switches to the Prepare tab.
 
 ## 0.2.0
 
-- **Own tab:** the wizard now lives in a Filament Calibrator tab in Orca's main window, with its own icon.
-- **I have a problem:** pick what goes wrong in your prints (strings, rough top surface, bulging corners, under-extrusion at speed, weak layers, part too big or small) and run only the tests that fix it.
-- **Part size:** corrects the filament's shrinkage from a measured part, without printing a test.
-- **Restore original values:** cancelling now offers to put back the values the filament had before the calibration.
-- **Past calibrations:** the start screen lists finished calibrations with date, printer and values, and can apply one again.
-- **Save reminder:** an orange box reminds you to save the profile in Orca.
-- **Brazilian Portuguese** UI.
-- **Extruder variants:** only the variant your printer uses is changed (e.g. Direct Drive Standard vs. High Flow).
+- Own tab: the wizard now lives in a Filament Calibrator tab in Orca's main window, with its own icon.
+- I have a problem: pick what goes wrong in your prints (strings, rough top surface, bulging corners, under-extrusion at speed, weak layers, part too big or small) and run only the tests that fix it.
+- Part size: corrects the filament's shrinkage from a measured part, without printing a test.
+- Restore original values: cancelling now offers to put back the values the filament had before the calibration.
+- Past calibrations: the start screen lists finished calibrations with date, printer and values, and can apply one again.
+- Save reminder: an orange box reminds you to save the profile in Orca.
+- Brazilian Portuguese UI.
+- Extruder variants: only the variant your printer uses is changed (e.g. Direct Drive Standard vs. High Flow).
 - The profile name in the summary is now part of the Basic information form.
 
 ## 0.1.0
