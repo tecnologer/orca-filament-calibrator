@@ -5,7 +5,7 @@
 # name = "Filament Calibrator"
 # description = "Guided per-filament calibration wizard for OrcaSlicer."
 # author = "tecnologer"
-# version = "0.2.5"
+# version = "0.2.6"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 tecnologer
@@ -111,6 +111,37 @@ def custom_steps(tests):
         raise ValueError(f"choice: {tests!r}")
     return _pick(tests, CUSTOM, CUSTOM_ORDER)
 
+# Modo Benchy: cada parte del barco y el síntoma que la arregla (None: no es del perfil de filamento, solo consejo).
+BENCHY = [("chimney", "stringing"), ("hull", "extrusion"), ("corners", "corners"), ("layers", "layers"),
+          ("bridge", "layers"), ("size", "size"), ("base", None)]
+# Dónde descargarlo si no está en el menú de Orca: el repositorio de la marca de la impresora (printer_model
+# empieza por la marca en todos los perfiles de 2.5.4), o la página oficial.
+BENCHY_SOURCES = [("creality", "Creality Cloud", "https://www.crealitycloud.com"),
+                  ("bambu lab", "MakerWorld", "https://makerworld.com"),
+                  ("prusa", "Printables", "https://www.printables.com"),
+                  ("anycubic", "Makeronline", "https://www.makeronline.com"),
+                  ("elegoo", "Nexprint", "https://www.nexprint.com")]
+BENCHY_OFFICIAL = ("3DBenchy.com", "https://www.3dbenchy.com")
+
+
+def benchy_source(printer_model):
+    model = str(printer_model or "").lower()
+    return next(((name, url) for brand, name, url in BENCHY_SOURCES if model.startswith(brand)), BENCHY_OFFICIAL)
+
+
+def benchy_symptoms(failed):
+    parts = dict(BENCHY)
+    if not set(failed) <= parts.keys():
+        raise ValueError(f"part: {failed!r}")
+    return list(dict.fromkeys(parts[p] for p, _ in BENCHY if p in failed and parts[p]))
+
+
+def benchy_result(failed):
+    """Partes marcadas como mal -> (pruebas en el orden de siempre, partes con su consejo en el orden del barco)."""
+    symptoms = benchy_symptoms(failed)
+    return (steps_for(symptoms) if symptoms else []), [p for p, _ in BENCHY if p in failed]
+
+
 # Claves de filamento que el wizard lee como base y puede escribir.
 KEYS = [
     "nozzle_temperature",
@@ -123,6 +154,11 @@ KEYS = [
     "filament_retraction_speed",
     *(key for plate in PLATES.values() for key in plate[:2]),
 ]
+# El paso de contracción también vigila filament_shrink: si cambió en Orca, no se sabe con cuál se imprimió.
+# ponytail: un cambio hecho antes de empezar la sesión no se detecta; habría que guardar la base al imprimir.
+REPORT_KEYS = [*KEYS, "filament_shrink"]       # todo lo que un paso calibra; la contracción vive en Basic information
+DRIFT_KEYS = {"shrink": REPORT_KEYS}
+DRIFT_TEXT = {"shrink": "drift_q_printed", "xy": "drift_q_printed_xy"}   # la pregunta es con qué se imprimió
 # Overrides de filamento que Orca deja en nil ("usa el de la impresora"): se leen y restauran como nil.
 NULLABLE = {"filament_retraction_length", "filament_retraction_speed"}
 # Se muestran para editar, pero solo se escriben si el usuario los cambia.
@@ -605,9 +641,26 @@ def _ratio_text(e):
     return "" if flow0 in (None, flow) else f" × {_n(flow)} / {_n(flow0)}"
 
 
+def _limited(raw, out, unit, note, tr):
+    """'= out unit', o '= raw → out unit (por qué)' si un límite cambió el resultado (auditoría 2.3)."""
+    if dec(raw) == dec(out):
+        return f"= {out}{unit}"
+    return f"= {_n(raw)} → {out}{unit} ({tr[note]})"
+
+
 def _offset_text(e, tr, main, initial, key):
-    out = e["computed"][key]
-    return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) = {out} °C"
+    raw = float(e["reading"]) + (float(initial) - float(main))    # sin primera capa: TypeError, sin fórmula
+    return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) {_limited(raw, e['computed'][key], ' °C', 'f_floor', tr)}"
+
+
+def _formula_retraction(e, tr):
+    """La sección de la torre donde cae la medida: la base va a 0 y la cima repite la última longitud."""
+    p, z = e["params"], e["reading"]
+    tower = tower_from_params(p)
+    i = max(n for n, (z0, _) in enumerate(tower) if z0 <= z)
+    where = tr["f_section"].format(z=_n(z), z0=_n(tower[i][0]))
+    return (f"{_n(p['start'])} + {min(i, len(tower) - 2)} × {_n(p['step'])}"
+            f" = {e['computed']['filament_retraction_length']} mm ({where})")
 
 
 def _formula_temp(e, tr):
@@ -636,10 +689,9 @@ FORMULAS = {
     "flow_pass2": _formula_pass,
     "mvs": lambda e, tr: (f"({_n(e['params']['start'])} + {_n(e['reading'])} × {_n(e['params']['step'])}){_ratio_text(e)}"
                           f" × {_n(MVS_MARGIN)} = {e['computed']['filament_max_volumetric_speed']} mm³/s"),
-    "retraction": lambda e, tr: (f"{_n(e['params']['start'])} + floor({_n(e['reading'])} − {_n(RETR_BASE)}) × {_n(e['params']['step'])}"
-                                 f" = {e['computed']['filament_retraction_length']} mm"),
-    "shrink": lambda e, tr: (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {_n(e['reading'])} / 100"
-                             f" = {e['computed']['filament_shrink']} %"),
+    "retraction": _formula_retraction,
+    "shrink": lambda e, tr: (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {_n(e['reading'])} / 100 "
+                             + _limited(_shrink_raw(e["reading"], e["before"]), e["computed"]["filament_shrink"], " %", "f_cap", tr)),
     "temp": _formula_temp,
     "bed": _formula_bed,
     "xy": _formula_xy,
@@ -688,20 +740,31 @@ def compute(step, reading, cur, p):
     if not lo - 1e-9 <= reading <= hi + 1e-9:
         raise ValueError(f"{fmt(reading)} fuera de rango [{fmt(lo)}, {fmt(hi)}]")
     choices = reading_choices(step, p)
-    if choices and step not in MULTI_PICK and not any(abs(reading - c) < 1e-6 for c in choices):
+    if choices and "picks" not in p and not any(abs(reading - c) < 1e-6 for c in choices):   # el promedio de marcados cae entre medias
         raise ValueError(f"{fmt(reading)} no es un valor impreso")    # las pasadas promedian: caen entre bloques
     return fn(reading, cur, p)
 
 
 # Pasadas de flujo: se marcan todos los bloques que empatan. En la gruesa manda el más alto (la fina baja
 # de 0 a -9 %, así cubre los dos); en la fina, el promedio.
-MULTI_PICK = {"flow_pass1": max, "flow_pass2": lambda xs: round(sum(xs) / len(xs), 2)}
+MULTI_PICK = {"flow_pass1": max, "flow_pass2": lambda xs: round(sum(xs) / len(xs), 2),
+              "pa": lambda xs: dround(sum(map(dec, xs)) / len(xs), 4)}
 DOUBT_PCT = -5    # los bloques de la gruesa van de 5 en 5: desde aquí la fina cae sobre el vecino que perdió
+
+
+def _shrink_ratio(model, real):
+    """Medida real / modelo en %, en decimal: 78.46 / 80 es 98.075 exacto (en float, 98.07499...)."""
+    m, r = float(model), float(real)            # texto que no es número: ValueError
+    if m <= 0:
+        raise ValueError(f"model: {model!r}")
+    return float(dec(r) * 100 / dec(m))
 
 
 def reading_of(step, value, extra, p):
     """La lectura del paso: `value`, o la que sale de los bloques marcados (extra["picks"]).
     None si los marcados no son vecinos. Con "casi iguales" (doubt), el punto medio entre las pasadas."""
+    if step == "shrink" and "real" in extra:
+        return _shrink_ratio(extra["model"], extra["real"])
     picks = extra.get("picks")
     if step not in MULTI_PICK or picks is None:
         return float(value)
@@ -711,6 +774,11 @@ def reading_of(step, value, extra, p):
         return None
     reading = MULTI_PICK[step](picks)
     return reading / 2 if extra.get("doubt") in ("same", "unsure") else reading
+
+
+def approx_keys(readings):
+    """Claves cuyo valor salió del punto medio porque las pasadas no se distinguían (doubt): se marcan en el resumen."""
+    return {k for e in readings if e.get("extra", {}).get("doubt") in ("same", "unsure") for k in e.get("saved", {})}
 
 
 def pass2_doubt(readings, reading):
@@ -736,7 +804,7 @@ def test_cleanup(step, snapshot, values, index):
             for k in TEST_WRITES.get(step, ()) if snapshot.get(k) is not None}
 
 
-UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow")  # lo que Atrás restaura
+UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow", "launched")  # lo que Atrás restaura
 
 
 @dataclass
@@ -759,6 +827,8 @@ class Session:
     drift: list = field(default_factory=list)       # elecciones ante valores descartados: {step, choice, keys}
     snapshot: dict = field(default_factory=dict)    # TEST_TOUCHED crudos al empezar: para deshacer lo que pone cada prueba
     unsaved: bool = False                           # el filamento tiene cambios sin guardar: guardar antes de otra prueba
+    launched: dict = field(default_factory=dict)    # paso -> columna 0 del flujo cuando el plugin generó su prueba
+    xy_base: dict = field(default_factory=dict)     # compensación XY del proceso al mostrar el paso xy
 
     def __post_init__(self):
         if not self.steps:
@@ -893,7 +963,7 @@ I18N = {
         "purpose_retraction": "Encuentra la retracción mínima que evita hilos y goteo en los desplazamientos. Más de la necesaria hace la impresión más lenta y puede causar atascos; menos deja hilos entre partes.",
         "how_temp": "Cada bloque de la torre se imprimió a una temperatura (de abajo hacia arriba baja de 5 en 5 °C). Elige el bloque con puentes limpios, voladizo sin caerse, superficie uniforme y sin hilos. Si varios se ven bien, elige el del medio. Opcional: intenta romper la torre con las manos; si se parte fácil en un bloque, esa temperatura es demasiado fría.",
         "how_mvs": "Usa un vernier o una regla y mide desde la cama hasta la altura donde la pared empieza a fallar: aparecen huecos, la superficie se vuelve mate o rugosa, o las capas se separan. Escribe esa altura; el plugin calcula el flujo y le resta un 15 % de margen.",
-        "how_pa": "Cada patrón tiene su valor impreso al lado. Elige el que tenga la punta de la esquina más definida y el ancho de línea más parejo: sin bulto en la punta ni hueco justo después. Míralo con luz rasante. Si dudas entre dos, elige el menor.",
+        "how_pa": "Cada patrón tiene su valor impreso al lado. Elige el que tenga la punta de la esquina más definida y el ancho de línea más parejo: sin bulto en la punta ni hueco justo después. Míralo con luz rasante. Si varios se ven igual, márcalos todos: se usa el promedio.",
         "how_flow": "Cada bloque tiene impreso su modificador. Elige el de superficie superior más lisa, con la guía junto a los bloques. En las pasadas, si varios empatan, márcalos todos.",
         "read_light": "Luz de lado: pon la pieza junto a una lámpara e inclínala; la luz rasante marca cada línea.",
         "read_nail": "Pasa la uña por encima: en el mejor bloque se desliza sin saltos.",
@@ -977,7 +1047,13 @@ I18N = {
         "resume": "Hay una sesión sin terminar para {filament} (paso {n} de {total}).",
         "btn_resume": "Continuar",
         "btn_new": "Empezar de nuevo",
+        "printed_title": "¿Con cuál imprimiste la pieza?",
+        "printed_col": "Al empezar",
+        "printed_use_session": "Con el de al empezar",
+        "printed_use_current": "Con el actual",
         "drift_title": "Valores descartados",
+        "drift_q_printed": "La contracción de tu perfil cambió desde que empezaste. El cálculo depende de con cuál se imprimió la pieza: elige esa.",
+        "drift_q_printed_xy": "La compensación X-Y de tu perfil de proceso cambió desde que se mostró este paso. El cálculo depende de con cuál se imprimió el cubo: elige esa.",
         "drift_text": "Los valores de los pasos anteriores no están en tu perfil actual; probablemente se descartaron al crear la prueba (Orca pregunta si conservar los cambios sin guardar). ¿Cuáles quieres usar para seguir?",
         "drift_col_current": "Actual en Orca",
         "drift_col_session": "Calibrado",
@@ -992,6 +1068,7 @@ I18N = {
         "btn_ai": "Copiar para pedir ayuda a una IA",
         "ai_edit": "Revisa o cambia el texto antes de copiarlo. No incluye hosts de impresión, cuentas ni rutas.",
         "ai_notes": "¿Qué ves en tus impresiones?",
+        "url_copied": "Dirección copiada.",
         "btn_copy": "Copiar",
         "ai_copied": "Copiado. Pégalo en la IA que uses (Claude, ChatGPT…) y cuéntale qué ves en tus impresiones.",
         "ai_intro": "Estoy calibrando un filamento en OrcaSlicer con el plugin Filament Calibrator. Abajo están mi equipo, cada prueba con el rango que imprimí, lo que leí, la fórmula y el resultado. Los resultados no me convencen: ¿qué puede estar mal y qué probarías?",
@@ -1018,6 +1095,11 @@ I18N = {
         "ai_saved": "Guardado (editado a mano)",
         "ai_guide": "Solo se mostró para el perfil de proceso; no se guardó.",
         "ai_outer": "exterior",
+        "ai_measures": "modelo → pieza",
+        "approx": "aproximado",
+        "f_floor": "mínimo del material",
+        "f_cap": "límite de Orca: 50–150 %",
+        "f_section": "a {z} mm: tramo desde {z0} mm",
         "ai_picks": "bloques marcados",
         "ai_doubt_same": "casi iguales a la pasada 1: punto medio",
         "ai_doubt_unsure": "no estaba seguro: punto medio",
@@ -1091,7 +1173,7 @@ I18N = {
         "suffix": "calibrado",
         "ask_temp": "Temperatura del mejor bloque (°C):",
         "ask_mvs": "Altura (mm) donde la superficie pierde calidad o falla:",
-        "ask_pa": "Valor de PA impreso junto al patrón más nítido:",
+        "ask_pa": "¿Qué patrones tienen las esquinas más nítidas? Si varios se ven igual, márcalos todos.",
         "ask_flow_yolo": "Modificador del bloque más liso; si dos empatan, el de menor valor:",
         "err_gap": "Marcaste bloques separados. Revísalos de nuevo: si dos empatan, los de en medio también deberían verse igual.",
         "doubt_q": "En la pasada 1 elegiste {base}, y no el bloque de al lado, más bajo. Ahora elegiste {value}, que queda cerca de ese bloque. ¿Se veían casi iguales?",
@@ -1103,6 +1185,54 @@ I18N = {
         "ask_flow_pass2": "¿Cuáles se ven y se sienten mejor? Si no notas diferencia, marca todos los que empaten.",
         "ask_retraction": "Altura (mm) donde empieza la primera sección sin hilos:",
         "level_problem": "Tengo un problema: corrige solo lo que falla",
+        "level_benchy": "Verificar con un Benchy: revisa un perfil con una pieza conocida",
+        "benchy_title": "Verificar con un Benchy",
+        "benchy_get_title": "1. Consigue el Benchy",
+        "benchy_get": "Orca ya lo trae: clic derecho en una zona vacía de la placa → Añadir Modelos Prácticos → 3DBenchy.",
+        "benchy_alt": "Si no lo encuentras en el menú, descárgalo y busca «Benchy»:",
+        "benchy_print_title": "2. Imprímelo",
+        "benchy_print": "Con tu impresora, este filamento y tu proceso de siempre, sin tocar velocidades. Si ya imprimiste un Benchy con este perfil, sáltate este paso.",
+        "benchy_check_title": "3. Revisa cada parte",
+        "benchy_ok_label": "Bien",
+        "benchy_bad_label": "Mal",
+        "benchy_unsure_label": "No sé",
+        "benchy_unsure_help": "«No sé» o sin marcar cuenta como bien.",
+        "btn_benchy_done": "Ver resultado",
+        "benchy_result_title": "Resultado del Benchy",
+        "benchy_all_ok": "Tu perfil está listo: ninguna parte salió mal.",
+        "benchy_tests": "Pruebas que lo corrigen: {steps}.",
+        "benchy_no_tests": "Nada de esto se corrige con una prueba de filamento: sigue los consejos.",
+        "btn_benchy_calibrate": "Calibrar esto",
+        "ai_intro_benchy": "Imprimí un 3DBenchy con este filamento y algunas partes salieron mal. ¿Qué me recomiendas ajustar?",
+        "ai_benchy": "Partes del Benchy que salieron mal",
+        "benchy_chimney_name": "Chimenea",
+        "benchy_chimney_look": "Entre la chimenea y la cabina, ¿hay hilos o pelos?",
+        "benchy_chimney_ok": "Bien: el espacio está limpio, sin hilos.",
+        "benchy_chimney_fix": "Hilos: la boquilla gotea al moverse de una pieza a otra. Se corrige con la temperatura y la retracción.",
+        "benchy_hull_name": "Casco (laterales)",
+        "benchy_hull_look": "¿Los laterales tienen surcos, huecos o rebabas, o se sienten ásperos?",
+        "benchy_hull_ok": "Bien: paredes parejas y lisas al tacto.",
+        "benchy_hull_fix": "Falta o sobra material. Se corrige con el flow ratio.",
+        "benchy_corners_name": "Esquinas de la cabina y ventanas",
+        "benchy_corners_look": "¿Las esquinas salen abultadas o redondeadas, o hay marcas justo después de cada esquina?",
+        "benchy_corners_ok": "Bien: esquinas rectas y definidas.",
+        "benchy_corners_fix": "La presión en la boquilla no sigue los cambios de velocidad. Se corrige con el pressure advance.",
+        "benchy_layers_name": "Capas del casco",
+        "benchy_layers_look": "Aprieta el casco con los dedos: ¿hay grietas o capas que se despegan?",
+        "benchy_layers_ok": "Bien: las capas no se separan.",
+        "benchy_layers_fix": "Las capas no se unen bien; suele ser una temperatura baja. Se corrige con la torre de temperatura.",
+        "benchy_bridge_name": "Techo de la cabina y proa",
+        "benchy_bridge_look": "Bajo el techo de la cabina (puente), ¿cuelgan hilos? ¿La proa (voladizo) sale enroscada o caída?",
+        "benchy_bridge_ok": "Bien: el techo es plano por debajo y la proa sale limpia.",
+        "benchy_bridge_fix": "Puentes y voladizos dependen sobre todo del ventilador de capa, que el plugin no calibra: súbelo si puedes. La temperatura también influye, y esa sí se prueba.",
+        "benchy_size_name": "Medidas",
+        "benchy_size_look": "Con un calibrador: largo 60 mm, ancho 31 mm y alto 48 mm. ¿Alguna no coincide?",
+        "benchy_size_ok": "Bien: las tres coinciden; unas décimas de diferencia son normales.",
+        "benchy_size_fix": "La pieza sale más grande o más chica. Se corrige con la contracción del filamento.",
+        "benchy_base_name": "Base y primera capa",
+        "benchy_base_look": "¿La base se ensancha hacia fuera (pata de elefante) o tiene esquinas levantadas?",
+        "benchy_base_ok": "Bien: base recta y pegada a la cama.",
+        "benchy_base_fix": "Es de la cama y la primera capa, no del filamento: revisa la altura de la primera capa (Z offset), la limpieza de la placa y la adhesión. El plugin no lo prueba.",
         "choose_symptoms": "¿Qué falla en tus impresiones? Puedes elegir varios.",
         "sym_stringing": "Hilos o goteo entre partes",
         "sym_extrusion": "Huecos entre líneas o superficie superior rugosa (sobre o subextrusión)",
@@ -1178,7 +1308,7 @@ I18N = {
         "purpose_retraction": "Finds the shortest retraction that stops stringing and oozing during travel moves. More than needed slows the print and can cause jams; less leaves strings between parts.",
         "how_temp": "Each block of the tower was printed at one temperature (going up it drops by 5 °C). Pick the block with clean bridges, overhangs that do not droop, an even surface and no strings. If several look good, pick the middle one. Optional: try to snap the tower by hand; if it breaks easily at a block, that temperature is too cold.",
         "how_mvs": "Use calipers or a ruler and measure from the bed up to the height where the wall starts to fail: gaps appear, the surface turns matte or rough, or layers split. Enter that height; the plugin works out the flow and takes 15% off as a safety margin.",
-        "how_pa": "Each pattern has its value printed next to it. Pick the one with the sharpest corner tip and the most even line width: no bulge at the tip and no gap right after it. Look at it under raking light. If torn between two, pick the lower.",
+        "how_pa": "Each pattern has its value printed next to it. Pick the one with the sharpest corner tip and the most even line width: no bulge at the tip and no gap right after it. Look at it under raking light. If several look the same, tick them all: their average is used.",
         "how_flow": "Each block has its modifier printed on it. Pick the one with the smoothest top surface, using the guide next to the blocks. In the passes, if several tie, tick them all.",
         "read_light": "Light from the side: hold the part next to a lamp and tilt it; grazing light shows every line.",
         "read_nail": "Run a fingernail over it: on the best block it glides without bumps.",
@@ -1262,7 +1392,13 @@ I18N = {
         "resume": "There is an unfinished session for {filament} (step {n} of {total}).",
         "btn_resume": "Resume",
         "btn_new": "Start over",
+        "printed_title": "Which one did you print with?",
+        "printed_col": "When you started",
+        "printed_use_session": "With the one from the start",
+        "printed_use_current": "With the current one",
         "drift_title": "Discarded values",
+        "drift_q_printed": "The shrinkage in your profile changed since you started. The result depends on which one the part was printed with: pick that one.",
+        "drift_q_printed_xy": "The X-Y compensation in your process profile changed since this step was shown. The result depends on which one the cube was printed with: pick that one.",
         "drift_text": "The values from earlier steps are not in your current profile; they were probably discarded when the test was created (Orca asks whether to keep unsaved changes). Which ones do you want to continue with?",
         "drift_col_current": "Current in Orca",
         "drift_col_session": "Calibrated",
@@ -1277,6 +1413,7 @@ I18N = {
         "btn_ai": "Copy to ask an AI for help",
         "ai_edit": "Review or change the text before copying it. It includes no print hosts, accounts or paths.",
         "ai_notes": "What do you see in your prints?",
+        "url_copied": "Address copied.",
         "btn_copy": "Copy",
         "ai_copied": "Copied. Paste it into the AI you use (Claude, ChatGPT…) and tell it what you see in your prints.",
         "ai_intro": "I'm calibrating a filament in OrcaSlicer with the Filament Calibrator plugin. Below are my setup and each test with the range I printed, what I read, the formula and the result. I'm not happy with the results: what could be wrong and what would you try?",
@@ -1303,6 +1440,11 @@ I18N = {
         "ai_saved": "Saved (edited by hand)",
         "ai_guide": "Only shown for the process profile; not saved.",
         "ai_outer": "outer",
+        "ai_measures": "model → part",
+        "approx": "approximate",
+        "f_floor": "material minimum",
+        "f_cap": "Orca's limit: 50–150%",
+        "f_section": "at {z} mm: section from {z0} mm",
         "ai_picks": "blocks ticked",
         "ai_doubt_same": "almost the same as pass 1: midpoint",
         "ai_doubt_unsure": "not sure: midpoint",
@@ -1376,7 +1518,7 @@ I18N = {
         "suffix": "calibrated",
         "ask_temp": "Temperature of the best block (°C):",
         "ask_mvs": "Height (mm) where the surface degrades or fails:",
-        "ask_pa": "PA value printed next to the sharpest pattern:",
+        "ask_pa": "Which patterns have the sharpest corners? If several look the same, tick them all.",
         "ask_flow_yolo": "Modifier of the smoothest block; if two tie, the lower one:",
         "err_gap": "You ticked blocks that are not next to each other. Check them again: if two tie, the ones in between should look the same too.",
         "doubt_q": "In pass 1 you picked {base}, not the lower block next to it. Now you picked {value}, which is close to that block. Did they look almost the same?",
@@ -1388,6 +1530,54 @@ I18N = {
         "ask_flow_pass2": "Which ones look and feel best? If you see no difference, tick all that tie.",
         "ask_retraction": "Height (mm) where the first stringing-free section starts:",
         "level_problem": "I have a problem: fix only what fails",
+        "level_benchy": "Check with a Benchy: review a profile with a known part",
+        "benchy_title": "Check with a Benchy",
+        "benchy_get_title": "1. Get the Benchy",
+        "benchy_get": "Orca already includes it: right-click an empty spot on the plate → Add Handy models → 3DBenchy.",
+        "benchy_alt": "If it is not in the menu, download it and search for “Benchy”:",
+        "benchy_print_title": "2. Print it",
+        "benchy_print": "With your printer, this filament and your usual process, without changing speeds. If you already printed a Benchy with this profile, skip this step.",
+        "benchy_check_title": "3. Check each part",
+        "benchy_ok_label": "Good",
+        "benchy_bad_label": "Bad",
+        "benchy_unsure_label": "Not sure",
+        "benchy_unsure_help": "“Not sure” or no answer counts as good.",
+        "btn_benchy_done": "See result",
+        "benchy_result_title": "Benchy result",
+        "benchy_all_ok": "Your profile is ready: no part came out bad.",
+        "benchy_tests": "Tests that fix it: {steps}.",
+        "benchy_no_tests": "None of this is fixed by a filament test: follow the advice.",
+        "btn_benchy_calibrate": "Calibrate this",
+        "ai_intro_benchy": "I printed a 3DBenchy with this filament and some parts came out bad. What do you recommend adjusting?",
+        "ai_benchy": "Benchy parts that came out bad",
+        "benchy_chimney_name": "Chimney",
+        "benchy_chimney_look": "Between the chimney and the cabin, are there strings or hairs?",
+        "benchy_chimney_ok": "Good: the gap is clean, no strings.",
+        "benchy_chimney_fix": "Stringing: the nozzle oozes while moving between parts. Fixed with temperature and retraction.",
+        "benchy_hull_name": "Hull (sides)",
+        "benchy_hull_look": "Do the sides have grooves, gaps or blobs, or do they feel rough?",
+        "benchy_hull_ok": "Good: even walls, smooth to the touch.",
+        "benchy_hull_fix": "Too little or too much material. Fixed with the flow ratio.",
+        "benchy_corners_name": "Cabin and window corners",
+        "benchy_corners_look": "Do the corners bulge or come out rounded, or are there marks right after each corner?",
+        "benchy_corners_ok": "Good: sharp, square corners.",
+        "benchy_corners_fix": "Nozzle pressure does not follow speed changes. Fixed with pressure advance.",
+        "benchy_layers_name": "Hull layers",
+        "benchy_layers_look": "Squeeze the hull with your fingers: are there cracks or layers coming apart?",
+        "benchy_layers_ok": "Good: the layers do not separate.",
+        "benchy_layers_fix": "The layers do not bond well; usually the temperature is too low. Fixed with the temperature tower.",
+        "benchy_bridge_name": "Cabin roof and bow",
+        "benchy_bridge_look": "Under the cabin roof (bridge), are strings hanging? Does the bow (overhang) curl up or droop?",
+        "benchy_bridge_ok": "Good: the roof is flat underneath and the bow is clean.",
+        "benchy_bridge_fix": "Bridges and overhangs depend mostly on the part cooling fan, which the plugin does not calibrate: raise it if you can. Temperature also plays a part, and that one is tested.",
+        "benchy_size_name": "Dimensions",
+        "benchy_size_look": "With calipers: length 60 mm, width 31 mm and height 48 mm. Is any of them off?",
+        "benchy_size_ok": "Good: all three match; a few tenths off is normal.",
+        "benchy_size_fix": "The part comes out larger or smaller. Fixed with the filament shrinkage.",
+        "benchy_base_name": "Base and first layer",
+        "benchy_base_look": "Does the base flare out (elephant's foot) or have lifted corners?",
+        "benchy_base_ok": "Good: straight base, stuck to the bed.",
+        "benchy_base_fix": "This is the bed and first layer, not the filament: check the first layer height (Z offset), plate cleanliness and adhesion. The plugin does not test it.",
         "choose_symptoms": "What goes wrong in your prints? You can pick several.",
         "sym_stringing": "Strings or oozing between parts",
         "sym_extrusion": "Gaps between lines or a rough top surface (over- or under-extrusion)",
@@ -1463,7 +1653,7 @@ I18N = {
         "purpose_retraction": "Encontra a menor retração que evita fios e vazamento nos deslocamentos. Mais que o necessário deixa a impressão mais lenta e pode causar entupimentos; menos deixa fios entre as partes.",
         "how_temp": "Cada bloco da torre foi impresso em uma temperatura (de baixo para cima cai de 5 em 5 °C). Escolha o bloco com pontes limpas, saliência sem cair, superfície uniforme e sem fios. Se vários parecerem bons, escolha o do meio. Opcional: tente quebrar a torre com as mãos; se ela parte fácil em um bloco, essa temperatura está fria demais.",
         "how_mvs": "Use um paquímetro ou uma régua e meça da mesa até a altura em que a parede começa a falhar: aparecem falhas, a superfície fica fosca ou áspera, ou as camadas se separam. Digite essa altura; o plugin calcula o fluxo e desconta 15 % de margem.",
-        "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se ficar entre dois, escolha o menor.",
+        "how_pa": "Cada padrão tem seu valor impresso ao lado. Escolha o que tem a ponta do canto mais definida e a largura de linha mais uniforme: sem calombo na ponta nem falha logo depois. Olhe com luz rasante. Se vários parecem iguais, marque todos: usa-se a média.",
         "how_flow": "Cada bloco tem seu modificador impresso. Escolha o de superfície superior mais lisa, com o guia junto aos blocos. Nas passadas, se vários empatarem, marque todos.",
         "read_light": "Luz de lado: coloque a peça perto de uma lâmpada e incline; a luz rasante marca cada linha.",
         "read_nail": "Passe a unha por cima: no melhor bloco ela desliza sem saltos.",
@@ -1547,7 +1737,13 @@ I18N = {
         "resume": "Há uma sessão inacabada para {filament} (passo {n} de {total}).",
         "btn_resume": "Continuar",
         "btn_new": "Começar de novo",
+        "printed_title": "Com qual você imprimiu a peça?",
+        "printed_col": "Ao começar",
+        "printed_use_session": "Com o do começo",
+        "printed_use_current": "Com o atual",
         "drift_title": "Valores descartados",
+        "drift_q_printed": "A contração do seu perfil mudou desde que você começou. O cálculo depende de com qual a peça foi impressa: escolha essa.",
+        "drift_q_printed_xy": "A compensação XY do seu perfil de processo mudou desde que esta etapa foi mostrada. O cálculo depende de com qual o cubo foi impresso: escolha essa.",
         "drift_text": "Os valores das etapas anteriores não estão no seu perfil atual; provavelmente foram descartados ao criar o teste (o Orca pergunta se deve manter as alterações não salvas). Quais você quer usar para continuar?",
         "drift_col_current": "Atual no Orca",
         "drift_col_session": "Calibrado",
@@ -1562,6 +1758,7 @@ I18N = {
         "btn_ai": "Copiar para pedir ajuda a uma IA",
         "ai_edit": "Revise ou altere o texto antes de copiar. Não inclui hosts de impressão, contas nem caminhos.",
         "ai_notes": "O que você vê nas suas impressões?",
+        "url_copied": "Endereço copiado.",
         "btn_copy": "Copiar",
         "ai_copied": "Copiado. Cole na IA que você usa (Claude, ChatGPT…) e conte o que você vê nas suas impressões.",
         "ai_intro": "Estou calibrando um filamento no OrcaSlicer com o plugin Filament Calibrator. Abaixo estão meu equipamento e cada teste com a faixa que imprimi, o que li, a fórmula e o resultado. Os resultados não me convencem: o que pode estar errado e o que você testaria?",
@@ -1588,6 +1785,11 @@ I18N = {
         "ai_saved": "Salvo (editado à mão)",
         "ai_guide": "Só foi mostrado para o perfil de processo; não foi salvo.",
         "ai_outer": "externo",
+        "ai_measures": "modelo → peça",
+        "approx": "aproximado",
+        "f_floor": "mínimo do material",
+        "f_cap": "limite do Orca: 50–150 %",
+        "f_section": "a {z} mm: trecho desde {z0} mm",
         "ai_picks": "blocos marcados",
         "ai_doubt_same": "quase iguais à passada 1: ponto médio",
         "ai_doubt_unsure": "sem certeza: ponto médio",
@@ -1661,7 +1863,7 @@ I18N = {
         "suffix": "calibrado",
         "ask_temp": "Temperatura do melhor bloco (°C):",
         "ask_mvs": "Altura (mm) em que a superfície perde qualidade ou falha:",
-        "ask_pa": "Valor de PA impresso ao lado do padrão mais nítido:",
+        "ask_pa": "Quais padrões têm os cantos mais nítidos? Se vários parecem iguais, marque todos.",
         "ask_flow_yolo": "Modificador do bloco mais liso; se dois empatarem, o de menor valor:",
         "err_gap": "Você marcou blocos separados. Confira de novo: se dois empatam, os do meio também deveriam parecer iguais.",
         "doubt_q": "Na passada 1 você escolheu {base}, e não o bloco ao lado, mais baixo. Agora escolheu {value}, que fica perto desse bloco. Pareciam quase iguais?",
@@ -1673,6 +1875,54 @@ I18N = {
         "ask_flow_pass2": "Quais parecem e se sentem melhores? Se não notar diferença, marque todos que empatarem.",
         "ask_retraction": "Altura (mm) onde começa a primeira seção sem fios:",
         "level_problem": "Tenho um problema: corrigir só o que falha",
+        "level_benchy": "Verificar com um Benchy: revise um perfil com uma peça conhecida",
+        "benchy_title": "Verificar com um Benchy",
+        "benchy_get_title": "1. Pegue o Benchy",
+        "benchy_get": "O Orca já traz: clique com o botão direito numa área vazia da placa → Adicionar Modelos Úteis → 3DBenchy.",
+        "benchy_alt": "Se não encontrar no menu, baixe e procure por “Benchy”:",
+        "benchy_print_title": "2. Imprima",
+        "benchy_print": "Com sua impressora, este filamento e seu processo de sempre, sem mexer nas velocidades. Se você já imprimiu um Benchy com este perfil, pule esta etapa.",
+        "benchy_check_title": "3. Revise cada parte",
+        "benchy_ok_label": "Bem",
+        "benchy_bad_label": "Mal",
+        "benchy_unsure_label": "Não sei",
+        "benchy_unsure_help": "“Não sei” ou sem marcar conta como bem.",
+        "btn_benchy_done": "Ver resultado",
+        "benchy_result_title": "Resultado do Benchy",
+        "benchy_all_ok": "Seu perfil está pronto: nenhuma parte saiu mal.",
+        "benchy_tests": "Testes que corrigem: {steps}.",
+        "benchy_no_tests": "Nada disso se corrige com um teste de filamento: siga as dicas.",
+        "btn_benchy_calibrate": "Calibrar isto",
+        "ai_intro_benchy": "Imprimi um 3DBenchy com este filamento e algumas partes saíram mal. O que você recomenda ajustar?",
+        "ai_benchy": "Partes do Benchy que saíram mal",
+        "benchy_chimney_name": "Chaminé",
+        "benchy_chimney_look": "Entre a chaminé e a cabine, há fios ou fiapos?",
+        "benchy_chimney_ok": "Bem: o espaço está limpo, sem fios.",
+        "benchy_chimney_fix": "Fios: o bico escorre ao se mover de uma parte a outra. Corrige-se com a temperatura e a retração.",
+        "benchy_hull_name": "Casco (laterais)",
+        "benchy_hull_look": "As laterais têm sulcos, falhas ou rebarbas, ou estão ásperas?",
+        "benchy_hull_ok": "Bem: paredes uniformes e lisas ao toque.",
+        "benchy_hull_fix": "Falta ou sobra material. Corrige-se com o flow ratio.",
+        "benchy_corners_name": "Cantos da cabine e janelas",
+        "benchy_corners_look": "Os cantos saem estufados ou arredondados, ou há marcas logo depois de cada canto?",
+        "benchy_corners_ok": "Bem: cantos retos e definidos.",
+        "benchy_corners_fix": "A pressão no bico não acompanha as mudanças de velocidade. Corrige-se com o pressure advance.",
+        "benchy_layers_name": "Camadas do casco",
+        "benchy_layers_look": "Aperte o casco com os dedos: há rachaduras ou camadas se soltando?",
+        "benchy_layers_ok": "Bem: as camadas não se separam.",
+        "benchy_layers_fix": "As camadas não se unem bem; costuma ser temperatura baixa. Corrige-se com a torre de temperatura.",
+        "benchy_bridge_name": "Teto da cabine e proa",
+        "benchy_bridge_look": "Sob o teto da cabine (ponte), há fios pendurados? A proa (balanço) sai enrolada ou caída?",
+        "benchy_bridge_ok": "Bem: o teto é plano por baixo e a proa sai limpa.",
+        "benchy_bridge_fix": "Pontes e balanços dependem sobretudo do ventilador de camada, que o plugin não calibra: aumente se puder. A temperatura também influi, e essa é testada.",
+        "benchy_size_name": "Medidas",
+        "benchy_size_look": "Com um paquímetro: comprimento 60 mm, largura 31 mm e altura 48 mm. Alguma não confere?",
+        "benchy_size_ok": "Bem: as três conferem; alguns décimos de diferença são normais.",
+        "benchy_size_fix": "A peça sai maior ou menor. Corrige-se com a contração do filamento.",
+        "benchy_base_name": "Base e primeira camada",
+        "benchy_base_look": "A base se alarga para fora (pé de elefante) ou tem cantos levantados?",
+        "benchy_base_ok": "Bem: base reta e grudada na mesa.",
+        "benchy_base_fix": "É da mesa e da primeira camada, não do filamento: revise a altura da primeira camada (Z offset), a limpeza da placa e a adesão. O plugin não testa isso.",
         "choose_symptoms": "O que dá errado nas suas impressões? Você pode escolher vários.",
         "sym_stringing": "Fios ou vazamento entre as partes",
         "sym_extrusion": "Falhas entre linhas ou superfície superior áspera (sobre ou subextrusão)",
@@ -1823,6 +2073,8 @@ def _ai_reading(e, tr):
         text += f" ({notes})"
     if "outer_x" in x:
         text += f" · {tr['ai_outer']}: X {fmt(x['outer_x'])} mm, Y {fmt(x['outer_y'])} mm"
+    if "real" in x:
+        text += f" · {tr['ai_measures']}: {x['model']} mm → {x['real']} mm"
     return text
 
 
@@ -1870,9 +2122,9 @@ def _ai_filament(data, tr):
         return "-" if d.get(k) in (None, "") else show_value(k, d[k], tr)
     if base is None:
         return [f"| {tr['ai_setting']} | {tr['ai_value']} |", "|---|---|",
-                *(f"| {tr.get('k_' + k, k)} | {cell(now, k)} |" for k in KEYS if k in now)]
+                *(f"| {tr.get('k_' + k, k)} | {cell(now, k)} |" for k in REPORT_KEYS if k in now)]
     return [f"| {tr['ai_setting']} | {tr['ai_start']} | {tr['ai_now']} |", "|---|---|---|",
-            *(f"| {tr.get('k_' + k, k)} | {cell(base, k)} | {cell(now, k)} |" for k in KEYS if k in now)]
+            *(f"| {tr.get('k_' + k, k)} | {cell(base, k)} | {cell(now, k)} |" for k in REPORT_KEYS if k in now)]
 
 
 # Una IP en el nombre del preset (p. ej. "K1C 0.4 192.168.0.186") es un host de impresión.
@@ -1893,6 +2145,8 @@ def _ai_equipment(info, printer, data, tr):
 
 def _ai_intro(data, tr):
     """Sin lecturas no se prometen pruebas, y se dice por qué faltan."""
+    if "benchy" in data:
+        return [tr["ai_intro_benchy"], ""]
     if data.get("readings"):
         return [tr["ai_intro"], ""]
     return [tr["ai_intro_values"], "", tr["ai_no_tests" if "base" in data else "ai_old"], ""]
@@ -1907,7 +2161,7 @@ def _ai_drift(drift, tr):
 def _ai_live(live, tr):
     """El perfil del filamento tal como está ahora en Orca: deja ver lo que Orca descartó o se cambió fuera."""
     return [f"## {tr['ai_live']}", f"| {tr['ai_setting']} | {tr['drift_col_current']} |", "|---|---|",
-            *(f"| {tr.get('k_' + k, k)} | {show_value(k, live[k], tr)} |" for k in KEYS if live.get(k) not in (None, "")), ""]
+            *(f"| {tr.get('k_' + k, k)} | {show_value(k, live[k], tr)} |" for k in REPORT_KEYS if live.get(k) not in (None, "")), ""]
 
 
 def ai_report(info, printer, data, tr, live=None):
@@ -1922,6 +2176,8 @@ def ai_report(info, printer, data, tr, live=None):
             lines += [f"## {tr[title]}", "", *_ai_tests(data[key], data, tr)]
     if data.get("drift"):
         lines += _ai_drift(data["drift"], tr)
+    if data.get("benchy"):
+        lines += [f"## {tr['ai_benchy']}", *(f"- {tr[f'benchy_{p}_name']}: {tr[f'benchy_{p}_look']}" for p in data["benchy"]), ""]
     if live:
         lines += _ai_live(live, tr)
     return "\n".join(lines)
@@ -2295,6 +2551,8 @@ button.danger{background:var(--err);border-color:var(--err)}
 .notice.err{border-color:var(--err)}
 .notice.warn{border:2px solid var(--warn-ink);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
 .sym{border:0;padding:0 0 0 12px;margin:4px 0 0}.sym legend{font-weight:600;margin-top:8px}
+.src{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px}.src code{overflow-wrap:anywhere}
+.bpart{border:0;border-top:1px solid var(--orca-border);padding:8px 0 0;margin:8px 0 0}.bpart legend{font-weight:600;padding:0}.bopts{display:flex;gap:16px;flex-wrap:wrap}
 .symopt{display:flex;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin:4px 8px 0 0;flex:none}
 .sub{border:0;padding:0 0 0 24px;margin:2px 0 0}.sub legend{padding:0;margin-top:4px;font-weight:400;color:var(--orca-muted)}.sub:disabled{opacity:.5}
 .hist{list-style:none;margin:0;padding:0 12px 8px}
@@ -2351,7 +2609,7 @@ const ICON_ERR='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stro
 const ICON_WARN='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warn-ink)" stroke-width="2.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>';
 function send(action,extra){
   if(busy)return;               // evita doble envío (doble clic en Siguiente)
-  busy=true;
+  busy=true;dropPreview();      // una vista previa que llegue después es de una lectura que ya se fue
   document.querySelectorAll("button").forEach(b=>b.disabled=true);
   orca.postMessage(Object.assign({action},extra||{}));
 }
@@ -2398,7 +2656,7 @@ function viewStart(m){
   h+=`<div class="field"><label for="brand">${esc(T.choose_brand)}</label><select id="brand" onchange="PICKED=true;fillFil()">${opts(Object.keys(CAT),m.vendor)}</select></div>`;
   h+=`<div class="field"><label for="fil">${esc(T.choose_filament)}</label><select id="fil" onchange="PICKED=true"></select></div>`;
   h+=`<fieldset class="field" style="border:0;padding:0;margin-top:16px"><legend style="font-weight:600">${esc(T.choose_level)}</legend>`;
-  for(const l of ["quick","standard","thorough","custom","problem"])
+  for(const l of ["quick","standard","thorough","custom","problem","benchy"])
     h+=`<label class="level"><input type="radio" name="lvl" value="${l}" ${l==="standard"?"checked":""} onchange="toggleSym()"><span>${esc(T["level_"+l])}</span></label>`;
   h+=`<fieldset id="sym" class="sym" hidden><legend>${esc(T.choose_symptoms)}</legend>`;
   h+=m.symptoms.map(([k,l])=>`<label class="symopt"><input type="checkbox" name="sym" value="${esc(k)}" aria-describedby="sym-err"><span>${esc(l)}</span></label>`).join("");
@@ -2428,7 +2686,33 @@ function startRun(){
   const sym=picked("sym"),tests=picked("test");
   for(const [l,n,list,err,msg] of [["problem","sym",sym,"sym-err",T.err_symptom],["custom","test",tests,"test-err",T.err_custom]])
     if(level()===l&&!list.length){$(err).textContent=msg;document.querySelector(`input[name=${n}]`).focus();return;}
+  if(level()==="benchy"){send('benchy',{filament:$('fil').value});return;}   // solo revisa: no abre sesión
   send('start',{filament:$('fil').value,level:level(),symptoms:sym,tests});
+}
+// Modo Benchy. La dirección va como texto con Copiar: no se sabe si el webview de Orca abre enlaces.
+const H2=t=>`<h2 style="font-size:14px;margin:0 0 8px">${esc(t)}</h2>`;
+function viewBenchy(m){
+  let h=header(T.benchy_title)+`<section class="card">${H2(T.benchy_get_title)}<p>${esc(T.benchy_get)}</p><p class="help">${esc(T.benchy_alt)}</p>`
+    +m.sources.map(([n,u],i)=>`<div class="src"><span>${esc(n)}: <code id="src-${i}">${esc(u)}</code></span><button class="secondary" onclick="copySrc(${i})">${esc(T.btn_copy)}</button></div>`).join("")
+    +`<p class="help" id="src-s" role="status"></p></section><section class="card">${H2(T.benchy_print_title)}<p style="margin:0">${esc(T.benchy_print)}</p></section>`
+    +`<section class="card">${H2(T.benchy_check_title)}<p class="help">${esc(T.benchy_unsure_help)}</p>`
+    +m.parts.map(([k,n,look,ok])=>`<fieldset class="bpart"><legend>${esc(n)}</legend><p class="help">${esc(look)} ${esc(ok)}</p><div class="bopts">`
+      +["ok","bad","unsure"].map(v=>`<label class="symopt"><input type="radio" name="b-${esc(k)}" value="${v}"><span>${esc(T["benchy_"+v+"_label"])}</span></label>`).join("")+`</div></fieldset>`).join("")+`</section>`;
+  return h+`<div class="actions"><button class="secondary" onclick="send('reset')">${esc(T.btn_cancel)}</button><div class="end"><button onclick="benchyDone(${esc(JSON.stringify({parts:m.parts.map(p=>p[0]),filament:m.filament}))})">${esc(T.btn_benchy_done)}</button></div></div>`;
+}
+function copySrc(i){const t=$("src-"+i).textContent;clip(t,()=>{$("src-s").textContent=T.url_copied;},()=>{getSelection().selectAllChildren($("src-"+i));});}
+function benchyDone(b){
+  const failed=b.parts.filter(k=>{const c=document.querySelector(`input[name="b-${k}"]:checked`);return c&&c.value==="bad";});   // "no sé" o sin marcar: bien
+  send('benchy_done',{failed,filament:b.filament});
+}
+function viewBenchyResult(m){
+  let h=header(T.benchy_result_title);
+  if(!m.advice.length)return h+`<div class="notice">${ICON_OK}<span>${esc(T.benchy_all_ok)}</span></div><div class="actions"><div class="end"><button onclick="send('reset')">${esc(T.btn_new)}</button></div></div>`;
+  h+=m.advice.map(([n,fix])=>`<section class="card">${H2(n)}<p style="margin:0">${esc(fix)}</p></section>`).join("");
+  h+=`<p>${esc(m.steps.length?T.benchy_tests.replace("{steps}",m.steps.join(", ")):T.benchy_no_tests)}</p>`;
+  const go=m.steps.length?`<button onclick="send('start',${esc(JSON.stringify({level:"problem",symptoms:m.symptoms,filament:m.filament}))})">${esc(T.btn_benchy_calibrate)}</button>`:"";
+  return h+`<div class="actions"><button class="secondary" onclick="send('reset')">${esc(T.btn_new)}</button><div class="end">${go}</div></div>`
+    +`<div class="tools"><div class="tools-row">${aiBtn(`,benchy:[${m.failed.map(f=>`'${f}'`).join(",")}]`)}</div><div class="diag" id="ai"></div></div>`;
 }
 function viewResume(m){
   return header()+`<div class="card"><p>${esc(m.text)}</p></div><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_new)}</button><div class="end"><button onclick="send('resume')">${esc(T.btn_resume)}</button></div></div><div id="confirm"></div>`;
@@ -2516,6 +2800,7 @@ function pickPlate(){
 function extra(){
   if(last.multi)return {picks:[...document.querySelectorAll("input[name=r]:checked")].map(i=>parseFloat(i.value))};   // el plugin deriva la lectura
   if(last.xy)return {outer_x:parseFloat($("o").value),outer_y:parseFloat($("oy").value)};
+  if(last.measure)return {model:$("e").value.trim(),real:$("r").value.trim()};   // el plugin divide en decimal
   const p=last.plates?plateOf():null;return p?{plate:p.id}:{};
 }
 // Ancho exterior del paso xy: mismo rango que valida el plugin (18-22 mm).
@@ -2536,6 +2821,7 @@ function readingValue(){
 // La vista previa vieja no cuenta: al cambiar la entrada se desactiva (y sus ediciones se olvidan),
 // y solo se pinta la respuesta a la última petición (seq).
 let pvTimer=null,pvSeq=0;
+function dropPreview(){clearTimeout(pvTimer);++pvSeq;}   // auditoría 2.2: ninguna respuesta pendiente vale ya
 function preview(){
   clearTimeout(pvTimer);
   document.querySelectorAll("#preview-v input").forEach(i=>{i.disabled=true;delete i.dataset.edited;});
@@ -2586,15 +2872,16 @@ function showDoubt(m){
   $("confirm").querySelector("button").focus();
 }
 // Ajuste / actual en Orca / resultado de la calibración (paso que lo calibró).
-function driftTable(rows){
-  return `<table><thead><tr><th>${esc(T.col_key)}</th><th>${esc(T.drift_col_current)}</th><th>${esc(T.drift_col_session)}</th></tr></thead><tbody>`
+function driftTable(rows,session){
+  return `<table><thead><tr><th>${esc(T.col_key)}</th><th>${esc(T.drift_col_current)}</th><th>${esc(session||T.drift_col_session)}</th></tr></thead><tbody>`
     +rows.map(r=>`<tr><td>${esc(r[0])}${r[3]?`<span class="help" style="display:block">${esc(r[3])}</span>`:""}</td><td class="num">${esc(r[1])}</td><td class="num"><b>${esc(r[2])}</b></td></tr>`).join("")+`</tbody></table>`;
 }
 let PENDING=null;   // la acción que esperaba (lectura o guardar): se reenvía con la elección
 function viewDrift(m){
   PENDING=m.pending;
-  return header(T.drift_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(T.drift_text)}</span></div><section class="card">${driftTable(m.rows)}<p class="help">${esc(T.drift_kept)}</p></section>`
-    +`<div class="actions"><button class="secondary" onclick="resolveDrift('current')">${esc(T.drift_use_current)}</button><div class="end"><button onclick="resolveDrift('session')">${esc(T.drift_use_session)}</button></div></div>`;
+  const p=m.printed;   // la pregunta es con qué se imprimió la pieza, no qué se descartó
+  return header(p?T.printed_title:T.drift_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(m.text||T.drift_text)}</span></div><section class="card">${driftTable(m.rows,p&&T.printed_col)}${p?"":`<p class="help">${esc(T.drift_kept)}</p>`}</section>`
+    +`<div class="actions"><button class="secondary" onclick="resolveDrift('current')">${esc(p?T.printed_use_current:T.drift_use_current)}</button><div class="end"><button onclick="resolveDrift('session')">${esc(p?T.printed_use_session:T.drift_use_session)}</button></div></div>`;
 }
 function resolveDrift(choice){send(PENDING.action,Object.assign({},PENDING,{drift:choice}));}
 function viewSummary(m){
@@ -2689,7 +2976,7 @@ function showDiag(t){
   const manual=()=>{box.innerHTML=`<label for="diag-t" class="help">${esc(T.diag_manual)}</label><textarea id="diag-t" readonly rows="8">${esc(t)}</textarea>`;const a=$("diag-t");a.focus();a.select();};
   clip(t,ok,manual);
 }
-const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone,drift:viewDrift};
+const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone,drift:viewDrift,benchy:viewBenchy,benchy_result:viewBenchyResult};
 function render(m){
   if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;DOCKED=m.docked===true;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
   if(m.screen==="diagnostic"){showDiag(m.text);return;}
@@ -2710,7 +2997,7 @@ function render(m){
     return;
   }
   if(m.screen==="doubt"){busy=false;document.querySelectorAll("button").forEach(b=>b.disabled=false);showDoubt(m);return;}   // sin repintar: los bloques marcados siguen
-  busy=false;last=m;
+  busy=false;last=m;dropPreview();
   $("app").innerHTML=(VIEWS[m.screen]||(()=>""))(m);
   if(m.screen!=="done"&&m.notice)(document.querySelector(".stepper")||document.querySelector(".sub")||document.querySelector("h1")).insertAdjacentHTML("afterend",notice(m));
   announce(m.error||m.warn?"":m.screen==="done"?m.text:m.notice);   // los errores y avisos ya son role=alert
@@ -2861,6 +3148,9 @@ if orca is not None:
             if s.step == "bed":
                 return {"plate": self._default_plate()}
             if s.step == "xy":
+                if not s.xy_base:           # la base con la que se imprime el cubo: se compara al registrar
+                    s.xy_base = self._process_xy()
+                    self._save(s)
                 return {"process": self._process_xy()}
             return {}
 
@@ -2874,14 +3164,17 @@ if orca is not None:
             """Datos del paso que manda la página, más los de Orca que el cálculo necesita."""
             extra = dict(msg.get("extra") or {})
             if s.step in FLOW0_STEPS:
-                preset = orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
-                flow0 = first_float(variant_get(config_or_none(preset, "filament_flow_ratio"), 0), None)
+                flow0 = s.launched.get(s.step) or self._flow0(s)     # la de la prueba que generó el plugin
                 if flow0:
                     extra["flow0"] = flow0
             if s.step == "xy":
-                cur = self._process_xy()
+                cur = s.xy_base or self._process_xy()
                 extra.update(cur_contour=cur["xy_contour_compensation"], cur_hole=cur["xy_hole_compensation"])
             return extra
+
+        def _flow0(self, s):
+            preset = orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
+            return first_float(variant_get(config_or_none(preset, "filament_flow_ratio"), 0), None)
 
         def _default_plate(self):
             try:
@@ -3032,8 +3325,9 @@ if orca is not None:
         # -- pantallas -------------------------------------------------------
         def _show_step(self, s, tr, notice=None, error=False):
             if s.done:
-                cur = s.base
-                rows = [[tr.get(f"k_{k}", k), show_value(k, cur.get(k, "-"), tr), show_value(k, v, tr)]
+                cur, approx = s.base, approx_keys(s.readings)
+                rows = [[tr.get(f"k_{k}", k), show_value(k, cur.get(k, "-"), tr),
+                         show_value(k, v, tr) + (f" ({tr['approx']})" if k in approx else "")]
                         for k, v in s.values.items()]
                 now = s.current()      # el formulario parte de lo calibrado (p. ej. la contracción)
                 basic = [[k, tr[f"b_{k}"], kind, now.get(k, ""), unit, lo, hi]
@@ -3073,7 +3367,7 @@ if orca is not None:
                  "resume": "any", "back": "any", "restore": "any",
                  "preview": "active", "launch": "active", "reading": "active", "check_saved": "active", "finish": "done", "use_calibrated": "done",
                  "dock": None, "panel_closed": None, "catalog": None, "diagnostic": None,
-                 "ai_report": None}
+                 "ai_report": None, "benchy": None, "benchy_done": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
         def _handle(self, msg, tr):
@@ -3100,8 +3394,30 @@ if orca is not None:
             cat, vendor, current = self._catalog()
             self._post_to(msg.get("view", "tab"), {"screen": "catalog", "catalog": cat, "vendor": vendor, "filament": current})
 
+        def _do_benchy(self, msg, s, tr):
+            """Modo Benchy: solo revisa; no abre sesión ni toca el perfil."""
+            if s is not None:               # hay una calibración abierta: no mezclar
+                self._show_start(tr)
+                return
+            model = orca.host.preset_bundle().current_printer_preset().config_value("printer_model")
+            source = benchy_source(model)
+            sources = [source] + ([BENCHY_OFFICIAL] if source[0] == "MakerWorld" else [])   # Bambu: también la oficial
+            self._post({"screen": "benchy", "filament": msg.get("filament"), "sources": [list(x) for x in sources],
+                        "parts": [[p, tr[f"benchy_{p}_name"], tr[f"benchy_{p}_look"], tr[f"benchy_{p}_ok"]] for p, _ in BENCHY]})
+
+        def _do_benchy_done(self, msg, s, tr):
+            failed = list(msg.get("failed") or [])
+            steps, advice = benchy_result(failed)
+            self._post({"screen": "benchy_result", "filament": msg.get("filament"), "failed": failed,
+                        "symptoms": benchy_symptoms(failed), "steps": [tr[f"name_{x}"] for x in steps],
+                        "advice": [[tr[f"benchy_{p}_name"], tr[f"benchy_{p}_fix"]] for p in advice]})
+
         def _do_ai_report(self, msg, s, tr):
-            if "history" in msg:
+            if "benchy" in msg:             # el perfil tal como está: no hay pruebas que explicar
+                benchy_symptoms(msg["benchy"])             # valida las partes
+                data, live = {"filament": orca.host.preset_bundle().current_filament_preset_names()[0],
+                              "values": self._live_slot(1, tr), "benchy": list(msg["benchy"])}, None
+            elif "history" in msg:
                 data = self._history()[int(msg["history"])]
                 # Solo si ese filamento es el activo: el perfil de otro no dice nada de esta calibración.
                 same = orca.host.preset_bundle().current_filament_preset_names()[0] == data.get("filament")
@@ -3199,12 +3515,21 @@ if orca is not None:
             if self._drifted(msg, s, tr):
                 return
             ok = self._auto_launch(s)
+            if ok and s.step in FLOW0_STEPS:
+                s.launched[s.step] = self._flow0(s)
+                self._save(s)
             self._show_step(s, tr, tr["auto_ready"] if ok else tr["auto_failed"], not ok)
 
         def _live_slot(self, slot, tr):
             """Lo que el perfil tiene ahora, con la misma columna de variante que escribe _apply."""
             preset, i = self._variant(slot, tr)
-            return filament_base(preset, i, orca.host.preset_bundle().current_printer_preset())
+            bundle = orca.host.preset_bundle()
+            live = filament_base(preset, i, bundle.current_printer_preset())
+            try:        # como la lee _read_filament: en la misma forma que s.base
+                live["filament_shrink"] = basic_display("filament_shrink", bundle.full_config_value("filament_shrink"))
+            except Exception:
+                pass
+            return live
 
         def _drift_rows(self, s, rows, tr):
             def step_name(k):
@@ -3216,21 +3541,36 @@ if orca is not None:
             """Orca pudo descartar lo aplicado al crear una prueba. True si hay que esperar la elección del usuario.
             `skip`: claves que la prueba del paso escribe ella misma (TEST_WRITES): no son un descarte."""
             # Todas las claves, no solo las que escribió la sesión: un cambio hecho en Orca también cambia la prueba.
-            rows = drift({k: v for k, v in s.current().items() if k in KEYS and k not in skip}, self._live_slot(s.slot, tr))
-            if not rows:
+            keys = DRIFT_KEYS.get(s.step, KEYS)
+            rows = drift({k: v for k, v in s.current().items() if k in keys and k not in skip}, self._live_slot(s.slot, tr))
+            xy = self._xy_drift(s)      # el proceso no se escribe: solo decide con qué base se calcula
+            if not rows and not xy:
                 return False
             choice = msg.get("drift")
-            if choice == "session":
-                self._write(s, {k: v for k, v, _ in rows}, tr)
-            elif choice == "current":   # no se escribe nada; los resultados siguen en s.calibrated
-                self._keep_current(s, msg, rows)
-            else:
+            if choice not in ("session", "current"):
                 pending = {k: v for k, v in msg.items() if k != "view"}
-                self._post({"screen": "drift", "rows": self._drift_rows(s, rows, tr), "pending": pending})
+                self._post({"screen": "drift", "rows": self._drift_rows(s, rows + xy, tr), "pending": pending,
+                            "text": tr[DRIFT_TEXT.get(s.step, "drift_text")], "printed": s.step in DRIFT_TEXT})
                 return True
-            s.drift.append({"step": s.step, "choice": choice, "keys": [k for k, _, _ in rows]})   # para la exportación
+            self._resolve_drift(s, msg, choice, rows, xy, tr)
+            s.drift.append({"step": s.step, "choice": choice, "keys": [k for k, _, _ in rows + xy]})   # para la exportación
             self._save(s)
             return False
+
+        def _resolve_drift(self, s, msg, choice, rows, xy, tr):
+            if choice == "session":
+                if rows:
+                    self._write(s, {k: v for k, v, _ in rows}, tr)
+                return
+            self._keep_current(s, msg, rows)   # no se escribe nada; los resultados siguen en s.calibrated
+            if xy:
+                s.xy_base = self._process_xy()
+
+        def _xy_drift(self, s):
+            """Paso xy: la compensación del proceso cambió desde que se mostró el paso (cuando se imprime el cubo)."""
+            if s.step != "xy" or not s.xy_base:
+                return []
+            return drift({k: fmt(v) for k, v in s.xy_base.items()}, {k: fmt(v) for k, v in self._process_xy().items()})
 
         def _keep_current(self, s, msg, rows):
             """El usuario sigue con lo que Orca tiene ahora."""

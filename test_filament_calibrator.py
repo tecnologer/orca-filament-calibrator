@@ -536,6 +536,30 @@ def check_wizard_base():
     talk({"action": "reading", "value": 0.03, "overrides": {}})
     assert FAKE.commits == [(1, {"filament_flow_ratio": "0.98,0.979"})]       # 0.95 * (0.98 + 0.03) / 0.98
 
+    # C1: si el plugin generó la prueba, vale la columna 0 de ese momento, no la de al registrar.
+    host = sys.modules["orca"].host
+    host.tools = types.SimpleNamespace(call=lambda name, args: {"status": "ok"})
+    try:
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+             {"action": "reading", "value": 0.04, "overrides": {}}, {"action": "launch"})
+        FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "0.9,0.95"   # columna 0 cambiada después
+        FAKE.commits = []
+        talk({"action": "reading", "value": 0.03, "overrides": {}})
+        assert FAKE.commits == [(1, {"filament_flow_ratio": "0.9,0.979"})], FAKE.commits   # con 0.98, no 0.9
+        host.tools = types.SimpleNamespace(call=lambda name, args: (_ for _ in ()).throw(RuntimeError("busy")))
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+        talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "quick"},
+             {"action": "reading", "value": 0.04, "overrides": {}}, {"action": "launch"})      # falló: se imprimirá a mano
+        FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "0.9,0.95"
+        FAKE.commits = []
+        talk({"action": "reading", "value": 0.03, "overrides": {}})
+        assert FAKE.commits == [(1, {"filament_flow_ratio": "0.9,0.982"})], FAKE.commits   # la columna 0 de ahora
+    finally:
+        del host.tools
+
 
 def check_redact():
     cfg = {"printhost_apikey": "k", "print_host": "h", "print_host_webui": "w", "PrintHost_Password": "p",
@@ -601,7 +625,7 @@ def check_wizard_drift():
     FAKE.commits = []
     mvs = {"action": "reading", "value": 20, "overrides": {}}
     d, = talk(mvs)
-    assert d["screen"] == "drift" and FAKE.commits == []                 # no registra ni escribe nada
+    assert d["screen"] == "drift" and d["printed"] is False and FAKE.commits == []   # no registra ni escribe nada
     assert d["rows"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
                          [es["k_nozzle_temperature_initial_layer"], "225 °C", "220 °C", es["name_temp"]]]
     assert d["pending"] == mvs
@@ -728,7 +752,17 @@ def check_formula():
     assert run("flow_yolo", 0.03, {"filament_flow_ratio": "0.98"}) == "0.98 + 0.03 = 1.01"
     assert run("flow_yolo", 0.03, {"filament_flow_ratio": "0.95"}, {"flow0": 0.98}) == "0.95 + 0.03 × 0.95 / 0.98 = 0.979"
     assert run("mvs", 15, {}) == "(5 + 15 × 0.5) × 0.85 = 10.6 mm³/s"
-    assert run("retraction", 5.6, {}) == "0 + floor(5.6 − 0.4) × 0.1 = 0.5 mm"
+    assert run("retraction", 5.6, {}) == "0 + 5 × 0.1 = 0.5 mm (a 5.6 mm: tramo desde 5.4 mm)"
+    # C3 (auditoría 2.3): los límites que se aplican salen en la fórmula.
+    assert run("retraction", 0, {}) == "0 + 0 × 0.1 = 0 mm (a 0 mm: tramo desde 0 mm)"
+    assert run("retraction", 21.4, {}) == "0 + 20 × 0.1 = 2 mm (a 21.4 mm: tramo desde 21.4 mm)"
+    assert run("shrink", 120, {"filament_shrink": "150"}) == f"150 % × 120 / 100 = 180 → 150 % ({es['f_cap']})"
+    assert run("bed", 45, {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "50"}, {"plate": "smooth"}) == \
+        f"{es['k_hot_plate_temp_initial_layer']}: 45 + (50 − 60) = 35 → 45 °C ({es['f_floor']})"
+    for lang in ("en", "pt"):                                                          # mismo número final
+        s2 = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_shrink": "150"}, steps=["shrink"])
+        s2.record(120)
+        assert fc.formula_text(s2.readings[0], I18N[lang]).endswith(f"→ 150 % ({I18N[lang]['f_cap']})"), lang
     assert run("shrink", 99, {"filament_shrink": "98"}) == "98 % × 99 / 100 = 97.02 %"
     assert run("temp", 210, {"nozzle_temperature": "215", "nozzle_temperature_initial_layer": "225"}) == \
         f"{es['k_nozzle_temperature_initial_layer']}: 210 + (225 − 215) = 220 °C"
@@ -1020,6 +1054,11 @@ def _orca_saves():
 
 
 def check_reading_of():
+    pa = step_params("pa", False, {})
+    assert reading_of("pa", 0, {"picks": [0.02, 0.025]}, pa) == 0.0225              # PA: el promedio de las que empatan
+    assert reading_of("pa", 0, {"picks": [0.01, 0.025]}, pa) is None                # separadas
+    assert reading_of("pa", 0.04, {"picks": [0.04]}, pa) == 0.04                   # una sola: como antes
+    assert compute("pa", 0.0225, {}, {**pa, "picks": [0.02, 0.025]}) == {"enable_pressure_advance": "1", "pressure_advance": "0.0225"}
     assert reading_of("flow_pass1", 0, {"picks": [0, -5]}, {}) == 0               # empate: el más alto, la fina cubre los dos
     assert reading_of("flow_pass2", 0, {"picks": [-2, -3, -4]}, {}) == -3          # fina: el promedio
     assert reading_of("flow_pass2", 0, {"picks": [-3, -2]}, {}) == -2.5
@@ -1027,14 +1066,14 @@ def check_reading_of():
     assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "same"}, {}) == -3 # casi iguales: el punto medio
     assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "unsure"}, {}) == -3
     assert reading_of("flow_pass2", 0, {"picks": [-6], "doubt": "clear"}, {}) == -6
-    assert reading_of("flow_pass2", -4, {}, {}) == -4 and reading_of("pa", 0.04, {"picks": [0.02]}, {}) == 0.04
+    assert reading_of("flow_pass2", -4, {}, {}) == -4 and reading_of("temp", 215, {"picks": [210]}, {}) == 215
     for bad in ([-3.5], []):
         try:
             reading_of("flow_pass2", 0, {"picks": bad}, {})
         except ValueError:
             continue
         raise AssertionError(bad)
-    assert compute("flow_pass2", -2.5, {"filament_flow_ratio": "1"}, {})["filament_flow_ratio"] == "0.975"
+    assert compute("flow_pass2", -2.5, {"filament_flow_ratio": "1"}, {"picks": [-2, -3]})["filament_flow_ratio"] == "0.975"
     one, tie = [{"step": "flow_pass1", "extra": {"picks": [-5]}}], [{"step": "flow_pass1", "extra": {"picks": [0, -5]}}]
     assert pass2_doubt(one, -5) and pass2_doubt(one, -9) and not pass2_doubt(one, -4)
     assert not pass2_doubt(tie, -9) and not pass2_doubt([], -9)
@@ -1045,6 +1084,106 @@ def check_reading_of():
     e = {"step": "flow_pass2", "reading": -3, "extra": {"picks": [-2, -3, -4]}}
     assert fc._ai_reading(e, es) == f"-3 % ({es['ai_picks']}: -2, -3, -4)"
     assert fc._ai_reading({"step": "flow_pass2", "reading": -3, "extra": {"picks": [-3]}}, es) == "-3 %"
+
+
+def check_shrink_measures():
+    """C5 (auditoría 2.5): el cociente de las dos medidas se calcula en decimal, no en el float de la página."""
+    assert reading_of("shrink", 98.07499999999999, {"model": "80", "real": "78.46"}, {}) == 98.075
+    assert compute("shrink", reading_of("shrink", None, {"model": "80", "real": "78.46"}, {}),
+                   {"filament_shrink": "100"}, {}) == {"filament_shrink": "98.08"}
+    assert reading_of("shrink", 0, {"model": "40", "real": "39.23"}, {}) == 98.075     # misma proporción
+    assert reading_of("shrink", 0, {"model": "0.5", "real": "0.49"}, {}) == 98.0       # cualquier medida positiva
+    assert reading_of("shrink", 99, {}, {}) == 99.0                                    # sesión vieja: el número suelto
+    # C2 (auditoría 2.4): la contracción editada en el resumen sale en la tabla del filamento.
+    es = I18N["es"]
+    entry = {"filament": "X", "base": {"filament_shrink": "100"}, "values": {"filament_shrink": "97"},
+             "readings": [{"step": "shrink", "reading": 99}]}
+    text = fc.ai_report({}, ("K1", {}), entry, es, {"filament_shrink": "97"})
+    assert f"| {es['k_filament_shrink']} | 100 % | 97 % |" in text, text
+    assert f"| {es['k_filament_shrink']} | 97 % |" in text                                # y en lo que tiene Orca ahora
+    e = {"step": "shrink", "reading": 98.075, "extra": {"model": "80", "real": "78.46"}}
+    assert fc._ai_reading(e, es) == f"98.075 % · {es['ai_measures']}: 80 mm → 78.46 mm", fc._ai_reading(e, es)
+    for bad in ({"model": "0", "real": "1"}, {"model": "x", "real": "1"}):
+        assert rejects(reading_of, "shrink", 99, bad, {}), bad
+
+
+def check_benchy():
+    """Modo Benchy: de las partes que salieron mal a las pruebas; no escribe nada."""
+    src = fc.benchy_source
+    assert src("Creality K1 Max")[0] == "Creality Cloud" and src("bambu lab X1 Carbon")[0] == "MakerWorld"
+    assert src("Prusa MK4")[0] == "Printables" and src("Anycubic Kobra 3")[0] == "Makeronline"
+    assert src("ELEGOO Centauri Carbon")[0] == "Nexprint"
+    assert src("Qidi X-Plus 3") == src("") == src(None) == fc.BENCHY_OFFICIAL
+    assert fc.benchy_result([]) == ([], [])
+    assert fc.benchy_result(["hull", "chimney"]) == (["temp", "flow_yolo", "retraction"], ["chimney", "hull"])
+    assert fc.benchy_result(["base"]) == ([], ["base"])
+    assert fc.benchy_result(["bridge", "layers"]) == (["temp"], ["layers", "bridge"])     # sin repetir
+    assert rejects(fc.benchy_result, ["mast"])
+    assert fc.benchy_result([p for p, _ in fc.BENCHY])[1] == [p for p, _ in fc.BENCHY]     # todas mal
+    for lang in I18N.values():                                                         # cada parte, sus tres textos
+        for part, _ in fc.BENCHY:
+            assert all(lang.get(f"benchy_{part}_{k}") for k in ("name", "look", "ok", "fix")), part
+
+    es = I18N["es"]
+    FAKE.reset()
+    view, = talk({"action": "benchy", "filament": "Generic PETG @K1"})
+    assert view["screen"] == "benchy" and view["filament"] == "Generic PETG @K1"
+    assert view["sources"] == [list(src("Creality K1"))]                               # la impresora del fake
+    assert [p[0] for p in view["parts"]] == [p for p, _ in fc.BENCHY]
+    FAKE.printer.cfg["printer_model"] = "Bambu Lab P1S"
+    assert talk({"action": "benchy"})[0]["sources"] == [list(src("Bambu Lab")), list(fc.BENCHY_OFFICIAL)]
+    FAKE.commits = []
+    res, = talk({"action": "benchy_done", "failed": ["hull", "base"], "filament": "Generic PETG @K1"})
+    assert res["screen"] == "benchy_result" and FAKE.commits == [] and res["symptoms"] == ["extrusion"]
+    assert res["steps"] == [es["name_flow_yolo"]] and [a[0] for a in res["advice"]] == [es["benchy_hull_name"], es["benchy_base_name"]]
+    assert res["filament"] == "Generic PETG @K1" and res["failed"] == ["hull", "base"]
+    assert talk({"action": "benchy_done", "failed": []})[0]["steps"] == []
+    step, = talk({"action": "start", "level": "problem", "symptoms": res["symptoms"], "filament": "Generic PETG @K1"})
+    assert step["title"] == es["name_flow_yolo"]                                       # "Calibrar esto"
+    text = talk({"action": "ai_report", "benchy": ["hull"]})[0]["text"]
+    assert es["ai_intro_benchy"] in text and es["benchy_hull_name"] in text and es["ai_old"] not in text
+    talk({"action": "reset"})
+
+
+def check_wizard_printed_base():
+    """C1 (auditoría 2.1): la contracción cambió entre imprimir y medir: se pregunta con cuál se imprimió."""
+    es, name = I18N["es"], "Conjure PLA Silk @K1"
+    start = {"action": "start", "level": "problem", "symptoms": ["size"], "filament": name}
+    FAKE.reset()
+    assert talk(start, {"action": "reading", "value": 99})[-1]["screen"] == "summary"    # sin cambio no pregunta
+    FAKE.reset()
+    talk(start)
+    FAKE.preset(name).cfg["filament_shrink"] = "98%"
+    FAKE.commits = []
+    d, = talk({"action": "reading", "value": 99})
+    assert d["screen"] == "drift" and d["text"] == es["drift_q_printed"] and d["printed"] is True and FAKE.commits == []
+    assert d["rows"] == [[es["k_filament_shrink"], "98 %", "100 %", ""]], d["rows"]
+    talk({"action": "reading", "value": 99, "drift": "current"})
+    assert FAKE.commits[-1] == (1, {"filament_shrink": "97.02%"}), FAKE.commits      # 98 x 0.99
+    FAKE.reset()
+    talk(start)
+    FAKE.preset(name).cfg["filament_shrink"] = "98%"
+    talk({"action": "reading", "value": 99, "drift": "session"})
+    assert FAKE.commits[-1] == (1, {"filament_shrink": "99%"}), FAKE.commits         # se imprimió al 100 %
+
+    # XY: la compensación del proceso cambió entre mostrar el paso (cuando se imprime el cubo) y registrar.
+    holes = {"action": "start", "level": "problem", "symptoms": ["holes"], "filament": name}
+    xy = {"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20.3}}
+    for choice, hole in (("session", "0.25 mm"), ("current", "0.3 mm")):
+        FAKE.reset()
+        talk(holes, {"action": "reading", "value": 99, "overrides": {}})
+        FAKE.process.cfg["xy_hole_compensation"] = "0.1"
+        d, = talk(xy)
+        assert d["screen"] == "drift" and d["text"] == es["drift_q_printed_xy"], d
+        assert d["rows"] == [[es["k_xy_hole_compensation"], "0.1 mm", "0.05 mm", ""]], d["rows"]
+        FAKE.commits = []
+        summary, = talk({**xy, "drift": choice})
+        assert FAKE.commits == [] and summary["guide"][1][2] == hole, (choice, summary["guide"])
+    FAKE.reset()                                                                       # después del paso xy ya no se vigila
+    FAKE.preset(name).cfg.update(hot_plate_temp="60", hot_plate_temp_initial_layer="60")
+    talk({**holes, "symptoms": ["holes", "sticks"]}, {"action": "reading", "value": 99, "overrides": {}}, xy)
+    FAKE.process.cfg["xy_hole_compensation"] = "0.1"
+    assert talk({"action": "reading", "value": 55, "overrides": {}, "extra": {"plate": "smooth"}})[0]["screen"] == "summary"
 
 
 def check_read_guide():
@@ -1067,6 +1206,13 @@ def check_read_guide():
 def check_wizard_flow_picks():
     es = I18N["es"]
     FAKE.reset()
+    step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["pa", "mvs"]})
+    step, = talk({"action": "reading", "value": 20, "overrides": {}})                # mvs va antes que pa
+    assert step["title"] == es["name_pa"] and step["multi"] is True and step["ask"] == es["ask_pa"]
+    FAKE.commits = []
+    talk({"action": "reading", "value": 0.02, "overrides": {}, "extra": {"picks": [0.02, 0.025]}})
+    assert FAKE.commits[0][1]["pressure_advance"].endswith("0.0225"), FAKE.commits
+    FAKE.reset()
     FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "1"
     step, = talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["flow"]})
     assert step["multi"] is True and step["ask"] == es["ask_flow_pass1"]
@@ -1081,6 +1227,13 @@ def check_wizard_flow_picks():
     summary, = talk({"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6], "doubt": "unsure"}})
     assert summary["screen"] == "summary" and FAKE.commits[0][1]["filament_flow_ratio"] == "0.922"
     assert summary["notice"].endswith(es["doubt_yolo"])
+    assert summary["rows"] == [[es["k_filament_flow_ratio"], "1", f"0.922 ({es['approx']})"]], summary["rows"]
+    FAKE.reset()
+    FAKE.preset("Conjure PLA Silk @K1").cfg["filament_flow_ratio"] = "1"
+    talk({"action": "start", "filament": "Conjure PLA Silk @K1", "level": "custom", "tests": ["flow"]},
+         {"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}})
+    summary, = talk({"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6], "doubt": "clear"}})
+    assert summary["rows"] == [[es["k_filament_flow_ratio"], "1", "0.893"]]           # sin duda: no es aproximado
     talk({"action": "reset"})
 
 
@@ -1863,6 +2016,9 @@ if __name__ == "__main__":
     check_reading_of()
     check_wizard_flow_picks()
     check_read_guide()
+    check_wizard_printed_base()
+    check_shrink_measures()
+    check_benchy()
     check_test_cleanup()
     check_wizard_save()
     check_wizard_save_guide_step()
