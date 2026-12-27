@@ -4,6 +4,20 @@ Each "## <version>" section becomes the notes of that release on GitHub and the 
 
 Orca shows the changelog as plain text, so write it without Markdown emphasis or code marks: no asterisks, no backticks. Start a line with "Fix:" for a fix and keep "- " for each item. The section must stay under 4000 characters, because the plugin hub cuts it there.
 
+## 0.2.6
+
+Fixes from a second review of the formulas, a Benchy check, and ties in pressure advance.
+
+- New: Check with a Benchy, on the start screen. It says where to get the model (Orca's Add Handy models menu, or your printer brand's model site with a Copy button), then you mark seven parts as Good, Bad or Not sure. Each bad part gets its likely cause and what to do, and Calibrate this runs the tests that fix it. It writes nothing.
+- Fix: if the shrinkage changed in Orca between starting and entering the measurement, the result used the new value even when the part was printed with the old one. The wizard now asks which one the part was printed with. The same goes for the X-Y compensation in the Holes and contours step.
+- Fix: when the wizard generates the YOLO or max flow test itself, it now uses the first-variant flow ratio from that moment, not from when you enter the reading.
+- Fix: part size was divided with binary floating point in the page, so 78.46 / 80 gave 98.07 instead of 98.08. The two measurements now go to the plugin and are divided as decimals, and the export lists them.
+- Fix: the formula under Will save left out the limits that change the result. It now shows the raw value and the limit (bed minimum, shrinkage 50-150%), and for retraction the tower section your height falls in.
+- Fix: the AI export did not show a shrinkage edited in the summary. Shrinkage is now in the filament tables.
+- Fix: a preview answer that arrived late could show the previous step's values on the next step. Pending previews are dropped when you continue or go back.
+- Pressure advance: tick every pattern that looks the same; their average is used, and patterns with a gap between them are refused.
+- Flow passes: when the midpoint was used because pass 2 looked almost the same as pass 1, the summary marks the flow ratio as approximate.
+
 ## 0.2.5
 
 Fixes from a review of the formulas and of how each result is applied, and a new export to ask an AI for help.
