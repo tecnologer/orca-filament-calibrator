@@ -628,7 +628,7 @@ def check_wizard_drift():
     assert d["screen"] == "drift" and d["printed"] is False and FAKE.commits == []   # no registra ni escribe nada
     assert d["rows"] == [[es["k_nozzle_temperature"], "220 °C", "215 °C", es["name_temp"]],
                          [es["k_nozzle_temperature_initial_layer"], "225 °C", "220 °C", es["name_temp"]]]
-    assert d["pending"] == mvs
+    assert {k: v for k, v in d["pending"].items() if k != "drift_rows"} == mvs
     step, = talk({**mvs, "drift": "session"})
     assert FAKE.commits[0] == (1, {"nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "220,230"})
     assert "filament_max_volumetric_speed" in FAKE.commits[1][1] and step["title"] == es["name_pa"]
@@ -1040,11 +1040,22 @@ def check_custom():
 def check_test_cleanup():
     snap = {"nozzle_temperature": "220,225", "nozzle_temperature_initial_layer": "225,230",
             "slow_down_layer_time": "8", "filament_max_volumetric_speed": None}
+    tower = dict.fromkeys(TEST_WRITES["temp"], "230")         # lo que la torre pone en todas las columnas
     # la prueba de temperatura puso su temperatura inicial en las dos variantes: la otra vuelve a la suya
-    assert test_cleanup("temp", snap, {"nozzle_temperature": "215"}, 0) == {
+    live = {"nozzle_temperature": "230,230", "nozzle_temperature_initial_layer": "230,230", "slow_down_layer_time": "0"}
+    assert test_cleanup("temp", snap, {"nozzle_temperature": "215"}, 0, live, tower) == {
         "nozzle_temperature": "215,225", "nozzle_temperature_initial_layer": "225,230"}
-    assert test_cleanup("mvs", snap, {}, 1) == {"slow_down_layer_time": "8"}      # sin valor de antes: no se toca
-    assert test_cleanup("flow_yolo", snap, {}, 0) == {} and test_cleanup("pa", {}, {}, 0) == {}
+    # una columna con otro valor que la activa no la puso la prueba: es del usuario (V6-1)
+    assert test_cleanup("temp", snap, {"nozzle_temperature": "215"}, 0, {"nozzle_temperature": "230,250"}, tower) == {
+        "nozzle_temperature": "215,250", "nozzle_temperature_initial_layer": "225,230"}
+    # sin el valor de la prueba nada se toma por suyo (V11-2); sin valor de antes, no se toca
+    assert test_cleanup("mvs", snap, {}, 1, live, {"slow_down_layer_time": "0"}) == {"slow_down_layer_time": "8"}
+    assert test_cleanup("mvs", snap, {}, 1, {**live, "slow_down_layer_time": "6"}, {"slow_down_layer_time": "0"}) == {
+        "slow_down_layer_time": "6"}
+    # Orca escribe slow_down_layer_time en una sola columna: vale para todas
+    assert test_cleanup("mvs", {**snap, "slow_down_layer_time": "8,9"}, {}, 1, live, {"slow_down_layer_time": "0"}) == {
+        "slow_down_layer_time": "8,9"}
+    assert test_cleanup("flow_yolo", snap, {}, 0, {}) == {} and test_cleanup("pa", {}, {}, 0, {}) == {}
     assert set(TEST_WRITES["pa"]) == {"filament_retract_when_changing_layer", "filament_wipe", "slow_down_layer_time"}
 
 
@@ -1105,6 +1116,806 @@ def check_shrink_measures():
     assert fc._ai_reading(e, es) == f"98.075 % · {es['ai_measures']}: 80 mm → 78.46 mm", fc._ai_reading(e, es)
     for bad in ({"model": "0", "real": "1"}, {"model": "x", "real": "1"}):
         assert rejects(reading_of, "shrink", 99, bad, {}), bad
+
+
+def check_audit_r3():
+    """Auditoría, revisión 3 (R1-R8)."""
+    es, name = I18N["es"], "Conjure PLA Silk @K1"
+    flow = {"action": "start", "filament": name, "level": "custom", "tests": ["flow"]}
+    def pass1():
+        FAKE.reset()
+        FAKE.preset(name).cfg["filament_flow_ratio"] = "1"
+        talk(flow, {"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}})
+    # R1: las 55 selecciones contiguas de la fina llegan al resumen o a la pregunta, nunca a un error.
+    for lo in range(-9, 1):
+        for hi in range(lo, 1):
+            picks = list(range(lo, hi + 1))
+            msg = {"action": "reading", "value": picks[0], "overrides": {}, "extra": {"picks": picks}}
+            pass1()
+            v, = talk(msg)
+            assert v["screen"] in ("summary", "doubt"), (picks, v)
+            if v["screen"] == "doubt":
+                for answer in ("same", "clear", "unsure"):
+                    pass1()
+                    talk(msg)
+                    v, = talk({**msg, "extra": {"picks": picks, "doubt": answer}})
+                    assert v["screen"] == "summary", (picks, answer, v)
+    pass1()
+    one = {"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}}
+    doubt, = talk(one)
+    assert doubt.pop("pending") == {**one, "doubt_base": "0.95"}
+    assert doubt == {"screen": "doubt", "text": es["doubt_q"].format(base="0.95", value="0.903"),
+                            "same": "0.926", "clear": "0.903"}
+    FAKE.commits = []
+    talk({**one, "extra": {"picks": [-5], "doubt": "same"}})
+    assert FAKE.commits[0][1]["filament_flow_ratio"] == "0.926", FAKE.commits
+    # R2 / V4-3: con cambio en Orca, primero el aviso; la duda llega después con la base elegida y sin el DOM del paso.
+    pass1()
+    FAKE.preset(name).cfg["filament_flow_ratio"] = "0.96"
+    six = {"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6]}}
+    d, = talk(six)
+    assert d["screen"] == "drift", d
+    doubt, = talk({**d["pending"], "drift": "current"})
+    assert (doubt["screen"], doubt["clear"], doubt["same"]) == ("doubt", "0.902", "0.931"), doubt   # base 0.96
+    assert "drift" not in doubt["pending"] and doubt["pending"]["extra"] == {"picks": [-6]}, doubt
+    for answer, out in (("clear", "0.902"), ("same", "0.931"), ("unsure", "0.931")):
+        FAKE.commits = []
+        pending = doubt["pending"]
+        summary, = talk({**pending, "extra": {**pending["extra"], "doubt": answer}})
+        assert summary["screen"] == "summary" and [c[1]["filament_flow_ratio"] for c in FAKE.commits] == [out], FAKE.commits
+        pass1()
+        FAKE.preset(name).cfg["filament_flow_ratio"] = "0.96"
+        talk({**talk(six)[0]["pending"], "drift": "current"})
+    # R5: el número del botón es el que se guarda, aunque el resultado se hubiera editado.
+    pass1()
+    edited = {**six, "overrides": {"filament_flow_ratio": 0.99}}
+    assert talk(edited)[0]["screen"] == "doubt"
+    FAKE.commits = []
+    summary, = talk({**edited, "extra": {"picks": [-6], "doubt": "same"}})
+    assert FAKE.commits[0][1]["filament_flow_ratio"] == "0.922", FAKE.commits
+    assert summary["rows"] == [[es["k_filament_flow_ratio"], "1", f"0.922 ({es['approx']})"]], summary["rows"]
+
+    # R3: el plugin generó YOLO a 1.00 y luego el flujo cambió a 0.90.
+    host = sys.modules["orca"].host
+    host.tools = types.SimpleNamespace(call=lambda name, args: {"status": "ok"})
+    try:
+        for choice, out in (("current", "0.95"), ("session", "1.05")):
+            FAKE.reset()
+            FAKE.preset(name).cfg["filament_flow_ratio"] = "1"
+            talk({"action": "start", "filament": name, "level": "custom", "tests": ["yolo"]}, {"action": "launch"})
+            FAKE.preset(name).cfg["filament_flow_ratio"] = "0.9"
+            yolo = {"action": "reading", "value": 0.05, "overrides": {}, "extra": {"picks": [0.05]}}
+            assert talk(yolo)[0]["screen"] == "drift"
+            FAKE.commits = []
+            talk({**yolo, "drift": choice})
+            assert FAKE.commits[-1][1]["filament_flow_ratio"] == out, (choice, FAKE.commits)
+    finally:
+        del host.tools
+
+    # R4: la contracción se vigila hasta guardar; una edición en el resumen manda.
+    size = {"action": "start", "level": "problem", "symptoms": ["size"], "filament": name}
+    for choice, out in (("current", "96%"), ("session", "99%")):
+        FAKE.reset()
+        summary = talk(size, {"action": "reading", "value": 99})[-1]
+        FAKE.preset(name).cfg["filament_shrink"] = "96%"
+        form = {r[0]: r[3] for r in summary["basic"]}
+        d, = talk({"action": "finish", "name": "PLA", "basic": form})
+        assert d["screen"] == "drift" and d["rows"][0][0] == es["k_filament_shrink"], d
+        FAKE.commits = []
+        assert talk({**d["pending"], "drift": choice})[0]["screen"] == "done"
+        assert FAKE.commits[-1][1]["filament_shrink"] == out, (choice, FAKE.commits)
+    FAKE.reset()
+    summary = talk(size, {"action": "reading", "value": 99})[-1]
+    FAKE.preset(name).cfg["filament_shrink"] = "96%"
+    form = {r[0]: r[3] for r in summary["basic"]}
+    assert talk({"action": "finish", "name": "PLA", "basic": {**form, "filament_shrink": "97"}})[0]["screen"] == "done"
+    assert FAKE.commits[-1][1]["filament_shrink"] == "97%", FAKE.commits
+
+    # R6: un redondeo no es un límite.
+    e = {"step": "shrink", "reading": 98.075, "extra": {"model": "80", "real": "78.46"}, "before": {"filament_shrink": "100"},
+         "computed": {"filament_shrink": "98.08"}}
+    assert fc.formula_text(e, es).endswith("= 98.08 %"), fc.formula_text(e, es)
+    # R7: la base por la medida, y solo al final se redondea: 98 x 54.5 / 56 = 95.375.
+    x = {"model": "56", "real": "54.5"}
+    assert compute("shrink", reading_of("shrink", None, x, {}), {"filament_shrink": "98"}, x) == {"filament_shrink": "95.38"}
+    # R8: el porcentaje una sola vez y la columna inicial es la de al empezar, aunque se adopte el valor de Orca.
+    assert fc.show_value("filament_shrink", "97%", es) == "97 %"
+    FAKE.reset()
+    talk(size)
+    FAKE.preset(name).cfg["filament_shrink"] = "98%"
+    summary, = talk({"action": "reading", "value": 99, "drift": "current"})
+    form = {r[0]: r[3] for r in summary["basic"]}
+    talk({"action": "finish", "name": "PLA", "basic": {**form, "filament_shrink": "97"}})
+    text = talk({"action": "ai_report", "history": 0})[0]["text"]
+    assert f"| {es['k_filament_shrink']} | 100 % | 97 % |" in text, text
+    assert "98 % × 99 / 100 = 97.02 %" in text and "%%" not in text and "% %" not in text, text
+
+
+def check_audit_r4():
+    """Auditoría, revisión 4 (V4-1, V4-2, V4-4, V4-5; V4-3 en check_audit_r3)."""
+    es, name = I18N["es"], "Conjure PLA Silk @K1"
+    # V4-1: otro filamento activo en el slot: no se escribe nada en él.
+    FAKE.reset()
+    talk({"action": "start", "filament": name, "level": "standard"}, {"action": "reading", "value": 215, "overrides": {}})
+    FAKE.current = "Generic PETG @K1"
+    petg = dict(FAKE.preset("Generic PETG @K1").cfg)
+    for msg in ({"action": "check_saved"}, {"action": "reading", "value": 20, "overrides": {}}, {"action": "back"},
+                {"action": "restore"}, {"action": "launch"}):
+        FAKE.commits = []
+        v, = talk(msg)
+        assert v["screen"] == "target" and "Generic PETG @K1" in v["text"] and name in v["text"], (msg, v)
+        assert FAKE.commits == [] and FAKE.preset("Generic PETG @K1").cfg == petg, msg
+    FAKE.current = name                                               # de vuelta al correcto: sigue
+    assert talk({"action": "check_saved"})[0]["title"] == es["name_mvs"]
+    FAKE.reset()                                                      # en el resumen, al guardar
+    summary = talk({"action": "start", "level": "problem", "symptoms": ["size"], "filament": name},
+                   {"action": "reading", "value": 99})[-1]
+    FAKE.current = "Generic PETG @K1"
+    FAKE.commits = []
+    v, = talk({"action": "finish", "name": "PLA", "basic": {r[0]: r[3] for r in summary["basic"]}})
+    assert v["screen"] == "target" and FAKE.commits == [] and FAKE.preset("Generic PETG @K1").cfg == petg, v
+    FAKE.reset()
+    talk({"action": "start", "filament": name, "level": "standard"}, {"action": "reading", "value": 215, "overrides": {}})
+    assert talk({"action": "check_saved"})[0]["title"] == es["name_mvs"]
+    # La copia guardada de un preset de sistema: en check_audit_r6 (V5-1), con confirmación.
+
+    # V4-2: un cambio que no es de flujo no cambia el flow0 con el que el plugin generó YOLO.
+    host = sys.modules["orca"].host
+    host.tools = types.SimpleNamespace(call=lambda n, a: {"status": "ok"})
+    try:
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+        FAKE.preset(name).cfg["filament_flow_ratio"] = "1,0.95"
+        talk({"action": "start", "filament": name, "level": "custom", "tests": ["yolo"]}, {"action": "launch"})
+        FAKE.preset(name).cfg.update(filament_flow_ratio="0.8,0.95", nozzle_temperature="220,226")
+        yolo = {"action": "reading", "value": 0.05, "overrides": {}, "extra": {"picks": [0.05]}}
+        assert talk(yolo)[0]["screen"] == "drift"
+        FAKE.commits = []
+        talk({**yolo, "drift": "current"})
+        assert FAKE.commits[-1][1]["filament_flow_ratio"] == "0.8,0.998", FAKE.commits    # 0.95 + 0.05 x 0.95 / 1
+    finally:
+        del host.tools
+
+    # V4-4: el aviso de XY dice qué cambió.
+    holes = {"action": "start", "level": "problem", "symptoms": ["holes"], "filament": name}
+    xy = {"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20}}
+    for shrink, hole, text in (("96%", "0.05", [es["drift_q_printed"]]), ("99%", "0.1", [es["drift_q_printed_xy"]]),
+                               ("96%", "0.1", [es["drift_q_printed"], es["drift_q_printed_xy"]])):
+        FAKE.reset()
+        talk(holes, {"action": "reading", "value": 99, "overrides": {}})
+        FAKE.preset(name).cfg["filament_shrink"] = shrink
+        FAKE.process.cfg["xy_hole_compensation"] = hole
+        d, = talk(xy)
+        assert d["screen"] == "drift" and d["printed"] is True and d["text"] == " ".join(text), (shrink, hole, d["text"])
+
+    # V4-5: con las dos medidas, la fórmula visible es la que se calcula.
+    e = {"step": "shrink", "reading": 97.32142857142857, "extra": {"model": "56", "real": "54.5"},
+         "before": {"filament_shrink": "98"}, "computed": {"filament_shrink": "95.38"}}
+    for lang in I18N.values():
+        assert fc.formula_text(e, lang) == "98 % × 54.5 / 56 = 95.38 %", fc.formula_text(e, lang)
+    talk({"action": "reset"})
+
+
+def check_audit_r6():
+    """Auditoría, revisiones 5 y 6 (V5-1 a V5-4, V6-1)."""
+    es, name = I18N["es"], "Conjure PLA Silk @K1"
+    std = {"action": "start", "filament": name, "level": "standard"}
+    t215 = {"action": "reading", "value": 215, "overrides": {}}
+    # V6-1: una edición en la columna de la otra variante se conserva al registrar y al restaurar.
+    for variant, col, other in (('"Direct Drive Standard"', 0, 1), ('"Direct Drive High Flow"', 1, 0)):
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = variant
+        talk(std)
+        temps = FAKE.preset(name).cfg["nozzle_temperature"].split(",")
+        temps[other] = "250"
+        FAKE.preset(name).cfg["nozzle_temperature"] = ",".join(temps)
+        FAKE.commits = []
+        talk(t215)
+        saved = FAKE.commits[-1][1]["nozzle_temperature"].split(",")
+        assert saved[col] == "215" and saved[other] == "250", (variant, FAKE.commits)
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = variant
+        talk(std)
+        FAKE.preset(name).cfg["nozzle_temperature"] = ",".join(temps)
+        FAKE.commits = []
+        talk({"action": "restore"})
+        assert FAKE.commits == [] and FAKE.preset(name).cfg["nozzle_temperature"] == ",".join(temps), FAKE.commits
+        # Lo que sí puso la torre (su inicio, 230) en la columna activa se sigue deshaciendo; otro valor
+        # sin torre es del usuario y se conserva (V10-2).
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = variant
+        talk(std)
+        temps[col] = "230"
+        FAKE.preset(name).cfg["nozzle_temperature"] = ",".join(temps)
+        talk({"action": "restore"})
+        restored = FAKE.preset(name).cfg["nozzle_temperature"].split(",")
+        assert restored[col] == ("220", "225")[col] and restored[other] == "250", restored
+
+    # V5-1: un perfil limpio con los mismos valores no es la copia sin que el usuario lo confirme.
+    def other(label):
+        FAKE.presets.append(FakePreset(label, {**FAKE.preset(name).cfg, "filament_shrink": "90%"}))
+        FAKE.current = label
+    for msg in (t215, {"action": "back"}, {"action": "restore"}, {"action": "check_saved"}):
+        FAKE.reset()
+        talk(std)
+        if msg["action"] in ("back", "check_saved"):
+            talk(t215)
+        other("PLA ya existente")
+        FAKE.commits = []
+        v, = talk(msg)
+        assert v["screen"] == "target" and "PLA ya existente" in v["text"] and name in v["text"], (msg, v)
+        assert FAKE.commits == [] and FAKE.preset("PLA ya existente").cfg["filament_shrink"] == "90%", msg
+        assert v["pending"] == msg and v["active"] == "PLA ya existente", v
+    assert talk({"action": "resume"})[0]["screen"] == "step"      # «No»: no cambia nada
+    assert FAKE.commits == []
+    # La copia guardada, confirmada, pasa a ser el destino; volver al original también se pregunta.
+    FAKE.reset()
+    talk(std, t215)
+    copy = FakePreset(name + " - copia", dict(FAKE.preset(name).cfg))
+    FAKE.presets.append(copy)
+    FAKE.current = copy.name
+    v, = talk({"action": "check_saved"})
+    assert v["screen"] == "target", v
+    v, = talk({**v["pending"], "adopt": copy.name})
+    assert v["error"] is False and v["notice"] == es["save_ok"], v
+    FAKE.commits = []
+    talk({"action": "reading", "value": 20, "overrides": {}})
+    assert FAKE.commits and copy.cfg["filament_max_volumetric_speed"], FAKE.commits
+    FAKE.current = name
+    FAKE.commits = []
+    assert talk({"action": "back"})[0]["screen"] == "target" and FAKE.commits == []
+
+    # V5-2: otra variante bajo el mismo nombre: no se escribe en su columna.
+    for first, second in (('"Direct Drive Standard"', '"Direct Drive High Flow"'),
+                          ('"Direct Drive High Flow"', '"Direct Drive Standard"')):
+        FAKE.reset()
+        FAKE.printer.cfg["printer_extruder_variant"] = first
+        talk(std, t215)
+        FAKE.printer.cfg["printer_extruder_variant"] = second
+        before = dict(FAKE.preset(name).cfg)
+        FAKE.commits = []
+        for msg in ({"action": "check_saved"}, {"action": "back"}, {"action": "restore"}):
+            v, = talk(msg)
+            assert v["error"] is True and "Direct Drive Standard" in v["notice"] and "Direct Drive High Flow" in v["notice"], v
+        assert FAKE.commits == [] and FAKE.preset(name).cfg == before, FAKE.commits
+        FAKE.printer.cfg["printer_extruder_variant"] = first     # de vuelta: sigue
+        assert talk({"action": "check_saved"})[0]["title"] == es["name_mvs"]
+
+    # V5-3: el flujo cambia con la pregunta de duda abierta: se vuelve a preguntar con las cifras nuevas.
+    FAKE.reset()
+    FAKE.preset(name).cfg["filament_flow_ratio"] = "1"
+    talk({"action": "start", "filament": name, "level": "custom", "tests": ["flow"]},
+         {"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}}, {"action": "check_saved"})
+    six = {"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6]}}
+    d, = talk(six)
+    assert d["clear"] == "0.893", d
+    FAKE.preset(name).cfg["filament_flow_ratio"] = "0.96"
+    p = d["pending"]
+    drift_screen, = talk({**p, "extra": {**p["extra"], "doubt": "clear"}})
+    assert drift_screen["screen"] == "drift", drift_screen
+    FAKE.commits = []
+    again, = talk({**drift_screen["pending"], "drift": "current"})
+    assert (again["screen"], again["clear"], again["same"]) == ("doubt", "0.902", "0.931") and FAKE.commits == [], again
+    p = again["pending"]
+    talk({**p, "extra": {**p["extra"], "doubt": "clear"}})
+    assert [c[1]["filament_flow_ratio"] for c in FAKE.commits] == ["0.902"], FAKE.commits
+
+    # V5-4: en XY, la contracción decide la pieza; la temperatura se pregunta aparte y no se revierte con ella.
+    holes = {"action": "start", "level": "problem", "symptoms": ["holes"], "filament": name}
+    xy = {"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20}}
+    FAKE.reset()
+    talk(holes, {"action": "reading", "value": 99, "overrides": {}})
+    FAKE.preset(name).cfg.update(filament_shrink="96%", nozzle_temperature="230,225")
+    d, = talk(xy)
+    assert d["screen"] == "drift" and d["printed"] is False and [r[0] for r in d["rows"]] == [es["k_nozzle_temperature"]], d
+    d, = talk({**d["pending"], "drift": "current"})
+    assert d["screen"] == "drift" and d["printed"] is True and [r[0] for r in d["rows"]] == [es["k_filament_shrink"]], d
+    FAKE.commits = []
+    talk({**d["pending"], "drift": "session"})
+    assert FAKE.preset(name).cfg["nozzle_temperature"] == "230,225" and FAKE.preset(name).cfg["filament_shrink"] == "99%", FAKE.commits
+    talk({"action": "reset"})
+
+
+def check_audit_r7():
+    """Auditoría, revisión 7 (V7-1 a V7-5), con los pasos del informe y la escritura correcta tras confirmar."""
+    es, name = I18N["es"], "Conjure PLA Silk @K1"
+    high = '"Direct Drive High Flow"'
+    # V7-1: con el diálogo abierto el flujo pasa a 0.96: las tres respuestas vuelven a preguntar, sin escribir.
+    def doubt_open(picks):
+        FAKE.reset()
+        FAKE.preset(name).cfg["filament_flow_ratio"] = "1"
+        talk({"action": "start", "filament": name, "level": "custom", "tests": ["flow"]},
+             {"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}})
+        _orca_saves()
+        talk({"action": "check_saved"})
+        q, = talk({"action": "reading", "value": picks[0], "overrides": {}, "extra": {"picks": picks}})
+        assert q["screen"] == "doubt", q
+        return q
+    def answer(q, choice):
+        p = q["pending"]
+        return talk({**p, "extra": {**p["extra"], "doubt": choice}})[0]
+    for lo in range(-9, 1):
+        for hi in range(lo, 1):
+            if lo + hi > -10:
+                continue
+            for choice in ("clear", "same", "unsure"):
+                q = doubt_open(list(range(lo, hi + 1)))
+                FAKE.preset(name).cfg["filament_flow_ratio"] = "0.96"
+                FAKE.commits = []
+                change = answer(q, choice)
+                assert change["screen"] == "drift", change
+                again, = talk({**change["pending"], "drift": "current"})
+                assert again["screen"] == "doubt" and FAKE.commits == [], (lo, hi, choice, again)
+    for choice, out, approx in (("same", "0.931", True), ("unsure", "0.931", True), ("clear", "0.902", False)):
+        q = doubt_open([-6])
+        FAKE.preset(name).cfg["filament_flow_ratio"] = "0.96"
+        again, = talk({**answer(q, choice)["pending"], "drift": "current"})
+        FAKE.commits = []
+        summary = answer(again, choice)
+        assert [c[1]["filament_flow_ratio"] for c in FAKE.commits] == [out], (choice, FAKE.commits)
+        assert summary["rows"][0][2].endswith(f"({es['approx']})") == approx, summary["rows"]
+    q = doubt_open([-6])                    # otra clave sola no vuelve a pedir el desempate
+    FAKE.preset(name).cfg["nozzle_temperature"] = "230,225"
+    d = answer(q, "same")
+    assert d["screen"] == "drift", d
+    FAKE.commits = []
+    summary, = talk({**d["pending"], "drift": "current"})
+    assert summary["screen"] == "summary" and [c[1]["filament_flow_ratio"] for c in FAKE.commits] == ["0.922"], FAKE.commits
+
+    # V7-2: la respuesta vale para las filas que se mostraron; una fila nueva se pregunta antes de escribir.
+    holes = {"action": "start", "level": "problem", "symptoms": ["holes"], "filament": name}
+    FAKE.reset()
+    talk(holes, {"action": "reading", "value": 99, "overrides": {}})
+    cfg = FAKE.preset(name).cfg
+    cfg["filament_shrink"] = "96%"
+    q, = talk({"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20}})
+    assert q["printed"] and len(q["rows"]) == 1, q
+    cfg["nozzle_temperature"] = "230,225"
+    FAKE.commits = []
+    d, = talk({**q["pending"], "drift": "session"})
+    assert d["screen"] == "drift" and [r[0] for r in d["rows"]] == [es["k_nozzle_temperature"]], d
+    assert FAKE.commits == [] and cfg["nozzle_temperature"] == "230,225"
+    d, = talk({**d["pending"], "drift": "current"})
+    assert d["printed"] and FAKE.commits == [], d
+    talk({**d["pending"], "drift": "session"})
+    assert cfg["nozzle_temperature"] == "230,225" and cfg["filament_shrink"] == "99%", FAKE.commits
+    # Una fila que cambia de valor o desaparece entre el aviso y la respuesta: se vuelve a mostrar, sin escribir.
+    for later, choice in ((x, c) for x in ("97%", "99%") for c in ("session", "current")):
+        FAKE.reset()
+        talk(holes, {"action": "reading", "value": 99, "overrides": {}})
+        FAKE.preset(name).cfg["filament_shrink"] = "96%"
+        q, = talk({"action": "reading", "value": 9.6, "overrides": {}, "extra": {"outer": 20}})
+        FAKE.preset(name).cfg["filament_shrink"] = later
+        FAKE.commits = []
+        v, = talk({**q["pending"], "drift": choice})
+        assert FAKE.commits == [] and (v["screen"] == "drift") == (later == "97%"), (later, choice, v)
+
+    # V7-3: sin prueba, una edición de la otra columna igual a la activa es del usuario.
+    for variant, col in (('"Direct Drive Standard"', 0), (high, 1)):
+        for action in ("reading", "restore"):
+            FAKE.reset()
+            FAKE.printer.cfg["printer_extruder_variant"] = variant
+            talk({"action": "start", "filament": name, "level": "standard"})
+            cfg = FAKE.preset(name).cfg
+            same = cfg["nozzle_temperature"].split(",")[col]
+            cfg["nozzle_temperature"] = f"{same},{same}"
+            talk({"action": action, "value": 215, "overrides": {}})
+            assert cfg["nozzle_temperature"].split(",")[1 - col] == same, (variant, action, cfg["nozzle_temperature"])
+    # Una prueba que igualó todas las columnas sí se deshace.
+    FAKE.reset()
+    talk({"action": "start", "filament": name, "level": "standard"})
+    FAKE.preset(name).cfg["nozzle_temperature"] = "230,230"   # la torre de PLA empieza en 230 °C
+    talk({"action": "restore"})
+    assert FAKE.preset(name).cfg["nozzle_temperature"] == "220,225"
+
+    # V7-4: Aplicar de nuevo en otra impresora o variante pregunta antes de escribir.
+    def history_entry():
+        FAKE.reset()
+        talk({"action": "start", "filament": name, "level": "custom", "tests": ["temp"]},
+             {"action": "reading", "value": 215, "overrides": {}}, {"action": "finish", "name": "Test", "basic": {}})
+    history_entry()
+    FAKE.commits = []
+    assert talk({"action": "reapply", "index": 0})[0]["screen"] == "done" and FAKE.commits   # mismo origen: sin preguntas
+    for change in ("variant", "printer", "old"):
+        history_entry()
+        if change == "variant":
+            FAKE.printer.cfg["printer_extruder_variant"] = high
+        elif change == "printer":
+            FAKE.printer.name = "K1 Max"
+        else:
+            hist = Path(FAKE.storage, "history.json")
+            data = json.loads(hist.read_text())
+            data[0].pop("origin")
+            hist.write_text(json.dumps(data))
+        FAKE.commits = []
+        v, = talk({"action": "reapply", "index": 0})
+        assert v["screen"] == "target" and FAKE.commits == [] and es["k_nozzle_temperature"] in v["text"], (change, v)
+        before = FAKE.preset(name).cfg["nozzle_temperature"]
+        assert talk({**v["pending"], v["key"]: v["active"]})[0]["screen"] == "done" and FAKE.commits, change
+        if change == "variant":
+            assert FAKE.preset(name).cfg["nozzle_temperature"].split(",")[1] == "215" and before.split(",")[0] == "215"
+
+    # La copia confirmada es el destino que guarda el historial.
+    FAKE.reset()
+    talk({"action": "start", "filament": name, "level": "custom", "tests": ["temp"]})
+    FAKE.presets.append(FakePreset("Mi copia", dict(FAKE.preset(name).cfg)))
+    FAKE.current = "Mi copia"
+    v, = talk({"action": "reading", "value": 215, "overrides": {}})
+    summary, = talk({**v["pending"], "adopt": "Mi copia"})
+    talk({"action": "finish", "name": "Test", "basic": {}})
+    FAKE.current = name
+    talk({"action": "reapply", "index": 0})
+    assert FAKE.current == "Mi copia" and FAKE.preset("Mi copia").cfg["nozzle_temperature"].startswith("215"), FAKE.current
+
+    # V7-5: una sesión sin origen (de antes de 0.2.6) pregunta el destino antes de escribir.
+    finish = {"action": "finish", "name": "Test", "basic": {}}
+    for msg in (finish, {"action": "check_saved"}, {"action": "back"}, {"action": "restore"}):
+        FAKE.reset()
+        if msg is finish:
+            talk({"action": "start", "filament": name, "level": "custom", "tests": ["temp"]}, {"action": "reading", "value": 215, "overrides": {}})
+        else:
+            talk({"action": "start", "filament": name, "level": "standard"}, {"action": "reading", "value": 215, "overrides": {}})
+        data = json.loads(own_session().read_text())
+        data.pop("origin")
+        own_session().write_text(json.dumps(data))
+        FAKE.printer.cfg["printer_extruder_variant"] = high
+        before = dict(FAKE.preset(name).cfg)
+        FAKE.commits = []
+        v, = talk(msg)
+        assert v["screen"] == "target" and FAKE.commits == [] and FAKE.preset(name).cfg == before, (msg, v)
+    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive Standard"'
+    talk({"action": "resume"})
+    v, = talk({"action": "check_saved"})
+    talk({**v["pending"], v["key"]: v["active"]})                   # confirmado: queda como origen
+    assert json.loads(own_session().read_text())["origin"] == v["active"]
+    FAKE.printer.cfg["printer_extruder_variant"] = high
+    assert talk({"action": "check_saved"})[0]["error"] is True      # ya conocido: otra variante se rechaza
+    talk({"action": "reset"})
+
+
+def check_audit_r8():
+    """Auditoría, revisión 8 (V8-1 a V8-4), con los pasos del informe y sus comprobaciones complementarias."""
+    name, other = "Conjure PLA Silk @K1", "Generic PETG @K1"
+    temp, initial, high = "nozzle_temperature", "nozzle_temperature_initial_layer", '"Direct Drive High Flow"'
+    def hist():
+        return Path(FAKE.storage, "history.json")
+    def history(*values):
+        FAKE.reset()
+        for value in values:
+            talk({"action": "start", "level": "custom", "tests": ["temp"], "filament": name},
+                 {"action": "reading", "value": value, "overrides": {}}, {"action": "finish", "name": f"Test {value}", "basic": {}})
+        FAKE.printer.cfg["printer_extruder_variant"] = high
+        FAKE.commits = []
+    # V8-1: cancelar la transferencia no cambia el filamento activo; confirmar sí lo selecciona y escribe.
+    history(210, 215)
+    FAKE.current = other
+    before = dict(FAKE.preset(other).cfg)
+    q, = talk({"action": "reapply", "index": 0})
+    assert q["screen"] == "target" and FAKE.current == other, (q, FAKE.current)
+    talk({"action": "resume"})
+    assert FAKE.current == other and FAKE.commits == [] and FAKE.preset(other).cfg == before
+    q, = talk({"action": "reapply", "index": 0})
+    assert talk({**q["pending"], q["key"]: q["active"]})[0]["screen"] == "done"
+    assert FAKE.current == name and len(FAKE.commits) == 1 and FAKE.preset(name).cfg[temp] == "215,215", FAKE.commits
+    # Un perfil que ya no existe: error, sin seleccionar ni escribir.
+    history(215)
+    data = json.loads(hist().read_text())
+    data[0]["filament"] = "Borrado"
+    hist().write_text(json.dumps(data))
+    FAKE.current = other
+    v, = talk({"action": "reapply", "index": 0})
+    assert v.get("error") is True and "Borrado" in v["text"] and FAKE.current == other and FAKE.commits == [], v
+
+    # V8-2: la confirmación aplica la entrada que se mostró, aunque cambie el orden del historial.
+    history(210, 215)
+    q, = talk({"action": "reapply", "index": 0})
+    assert "215" in q["text"]
+    hist().write_text(json.dumps(json.loads(hist().read_text())[::-1]))
+    assert talk({**q["pending"], q["key"]: q["active"]})[0]["screen"] == "done"
+    assert [(c[1][temp].split(",")[1], c[1][initial].split(",")[1]) for c in FAKE.commits] == [("215", "220")], FAKE.commits
+    # Una inserción antes del primer clic: la página manda el id de la fila que se ve.
+    history(210, 215)
+    row = talk({"action": "reset"})[0]["history"][0]
+    data = json.loads(hist().read_text())
+    hist().write_text(json.dumps([{**data[1], "date": "2027-01-01"}, *data]))       # otra instancia guardó una nueva
+    q, = talk({"action": "reapply", "index": 0, "id": row[4]})
+    assert "215" in q["text"], q
+    # La entrada desapareció entre la pregunta y la respuesta: no se escribe nada.
+    hist().write_text(json.dumps([data[1]]))
+    v, = talk({**q["pending"], q["key"]: q["active"]})
+    assert v.get("error") is True and FAKE.commits == [], v
+    # Dos entradas con el mismo nombre y distinto valor: cada id aplica la suya.
+    history(215, 210)
+    data = json.loads(hist().read_text())
+    for e in data:
+        e["name"] = "Igual"
+    hist().write_text(json.dumps(data))
+    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive Standard"'
+    rows = talk({"action": "reset"})[0]["history"]
+    for row, value in zip(rows, ("210", "215")):
+        FAKE.commits = []
+        assert talk({"action": "reapply", "index": 1 - rows.index(row), "id": row[4]})[0]["screen"] == "done"
+        assert FAKE.commits[0][1][temp].split(",")[0] == value, (value, FAKE.commits)
+
+    # V8-3: una torre que empieza en la temperatura activa también iguala la otra columna; se deshace.
+    host = sys.modules["orca"].host
+    try:
+        for variant, col in (('"Direct Drive Standard"', 0), (high, 1)):
+            for action in ("reading", "restore"):
+                for active, first in ((220, 235), (230, 235), (230, 230)):
+                    FAKE.reset()
+                    FAKE.printer.cfg["printer_extruder_variant"] = variant
+                    cfg = FAKE.preset(name).cfg
+                    def cols(a, b):
+                        return ",".join((str(a), str(b))[::1 if col == 0 else -1])
+                    cfg[temp], cfg[initial] = cols(active, 225), cols(active, first)
+                    def tool(method, args):
+                        if method == "calibration_generate_test":
+                            assert args["start"] == 230
+                            cfg[temp] = cfg[initial] = "230,230"
+                        return {"status": "ok"}
+                    host.tools = types.SimpleNamespace(call=tool)
+                    talk({"action": "start", "level": "custom", "tests": ["temp"], "filament": name}, {"action": "launch"})
+                    talk({"action": action, "value": 215, "overrides": {}})
+                    a = 215 if action == "reading" else active
+                    assert (cfg[temp], cfg[initial]) == (cols(a, 225), cols(a, first)), (variant, action, active, first, cfg[temp], cfg[initial])
+    finally:
+        del host.tools
+    # Torre manual (sin el puente) que empieza en la activa: igual; y una edición a otro valor tras laminar se conserva.
+    for edit in ("230", "228"):
+        FAKE.reset()
+        cfg = FAKE.preset(name).cfg
+        cfg[temp] = "230,225"
+        talk({"action": "start", "level": "custom", "tests": ["temp"], "filament": name})
+        cfg[temp] = f"230,{edit}"
+        talk({"action": "reading", "value": 215, "overrides": {}})
+        assert cfg[temp] == ("215,225" if edit == "230" else "215,228"), (edit, cfg[temp])
+
+    # V8-4: Restaurar y Atrás conservan una edición posterior de la otra columna, igual o distinta de la activa.
+    for action in ("back", "restore"):
+        for edit, expected in (("215,215", "220,215"), ("215,240", "220,240"), (None, "220,225")):
+            FAKE.reset()
+            cfg = FAKE.preset(name).cfg
+            talk({"action": "start", "level": "standard", "filament": name}, {"action": "reading", "value": 215, "overrides": {}})
+            if edit:
+                cfg[temp] = edit
+            talk({"action": action})
+            assert cfg[temp] == expected, (action, edit, cfg[temp])
+    talk({"action": "reset"})
+
+
+def check_audit_r9():
+    """Auditoría, revisión 9 (V9-1 a V9-4), con los pasos del informe y sus controles complementarios."""
+    name, temp, high = "Conjure PLA Silk @K1", "nozzle_temperature", '"Direct Drive High Flow"'
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    begin = lambda *tests: send("start", level="custom", tests=list(tests), filament=name) and FAKE.preset(name).cfg
+    # V9-1: una edición de la inactiva igual al inicio de la torre (230), sin torre, es del usuario; también después de registrar.
+    for i in (0, 1):
+        for edit in ("228", "230"):
+            for action in ("reading", "restore", "after"):
+                FAKE.reset()
+                if i:
+                    FAKE.printer.cfg["printer_extruder_variant"] = high
+                cfg = begin("temp")
+                if action == "after":
+                    send("reading", value=215)
+                parts = cfg[temp].split(",")
+                parts[1 - i] = edit
+                cfg[temp] = ",".join(parts)
+                send("reading", value=215) if action == "reading" else send("restore")
+                want = ["220", "225"]
+                want[1 - i] = edit
+                if action == "reading":
+                    want[i] = "215"
+                assert cfg[temp] == ",".join(want), (i, edit, action, cfg[temp])
+    # V9-2: Restaurar solo toca lo que la sesión cambió; con una temperatura calibrada, esa sí vuelve.
+    for tests, reading, want in ((("yolo",), False, "235,225"), (("temp", "yolo"), True, "220,225")):
+        FAKE.reset()
+        cfg = begin(*tests)
+        if reading:
+            send("reading", value=215)
+        cfg[temp] = "235,225"
+        FAKE.commits = []
+        send("restore")
+        assert cfg[temp] == want and (bool(FAKE.commits) == reading), (tests, cfg[temp], FAKE.commits)
+    # V9-3 y V9-4: la exportación sigue la fila mostrada por su id y dice con qué equipo se calibró.
+    FAKE.reset()
+    for value in (210, 215):
+        begin("temp")
+        send("reading", value=value)
+        send("finish", name=f"Test {value}", basic={})
+    row = send("reset")["history"][0]
+    path = Path(FAKE.storage, "history.json")
+    entries = json.loads(path.read_text())
+    path.write_text(json.dumps(entries[::-1]))
+    report = send("ai_report", history=0, id=row[4])["text"]
+    assert "Lo que leí: 215 °C" in report, report
+    FAKE.printer.name = "K1 Max"
+    FAKE.printer.cfg.update(printer_model="Creality K1 Max", printer_extruder_variant=high)
+    report = send("ai_report", history=0, id=row[4])["text"]
+    assert "## Calibración hecha con\n- K1 · Direct Drive Standard" in report, report
+    assert "## Equipo actual\n- Impresora: K1 Max" in report, report
+    path.write_text(json.dumps([{k: v for k, v in entries[0].items() if k not in ("origin", "printer")}]))
+    old = send("ai_report", history=0)["text"]
+    assert "## Calibración hecha con\n- No se guardó" in old, old
+    err = send("ai_report", history=0, id=row[4])                      # la fila ya no está: no se exporta otra
+    assert err["error"] is True and "text" in err and "Lo que leí" not in err["text"], err
+
+def check_audit_r10():
+    """Auditoría, revisión 10 (V10-1 a V10-4), con los pasos del informe y sus controles complementarios."""
+    name, temp, mvs, slow = "Conjure PLA Silk @K1", "nozzle_temperature", "filament_max_volumetric_speed", "slow_down_layer_time"
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    begin = lambda *tests: send("start", level="custom", tests=list(tests), filament=name)
+    host = sys.modules["orca"].host
+    # V10-1: una prueba que se dejó con Atrás sigue contando para Restaurar: manual y generada, una y dos veces Atrás.
+    for auto in (False, True):
+        for backs in (0, 1, 2):
+            FAKE.reset()
+            cfg = FAKE.preset(name).cfg
+            cfg.update({mvs: "12,16", slow: "8"})
+            def tool(method, args):
+                cfg.update({mvs: "200,200", slow: "0"})
+                return {"status": "ok"}
+            host.tools = types.SimpleNamespace(call=tool)
+            begin("temp", "mvs")
+            send("reading", value=215)
+            _orca_saves()
+            send("check_saved")
+            send("launch") if auto else cfg.update({mvs: "200,200", slow: "0"})
+            for _ in range(backs):
+                send("back")
+            send("restore")
+            del host.tools
+            assert (cfg[mvs], cfg[slow], cfg[temp]) == ("12,16", "8", "220,225"), (auto, backs, cfg[mvs], cfg[slow], cfg[temp])
+    # Atrás y seguir: la prueba se relanza y se registra; Restaurar igual vuelve todo.
+    FAKE.reset()
+    cfg = FAKE.preset(name).cfg
+    cfg.update({mvs: "12,16", slow: "8"})
+    begin("temp", "mvs")
+    send("reading", value=215)
+    cfg.update({mvs: "200,200", slow: "0"})
+    send("back")
+    send("reading", value=215)
+    send("restore")
+    assert (cfg[mvs], cfg[slow], cfg[temp]) == ("12,16", "8", "220,225"), (cfg[mvs], cfg[slow], cfg[temp])
+    # PA: sus ajustes auxiliares también vuelven tras Atrás (lo que escribe Orca: torre, tiempo 1; patrón, wipe 0).
+    FAKE.reset()
+    cfg = FAKE.preset(name).cfg
+    cfg.update({slow: "8", "filament_wipe": "1"})
+    begin("temp", "pa")
+    send("reading", value=215)
+    cfg.update({slow: "1", "filament_wipe": "0"})
+    send("back")
+    send("restore")
+    assert (cfg[slow], cfg["filament_wipe"]) == ("8", "1"), (cfg[slow], cfg["filament_wipe"])
+    # V10-2: estar en el paso no es haber lanzado la prueba; con la torre de verdad, sí se deshace.
+    for step in ("yolo", "temp"):
+        FAKE.reset()
+        cfg = FAKE.preset(name).cfg
+        begin(step)
+        cfg[temp] = "235,225"
+        FAKE.commits = []
+        send("restore")
+        assert cfg[temp] == "235,225" and not FAKE.commits, (step, cfg[temp], FAKE.commits)
+    FAKE.reset()
+    cfg = FAKE.preset(name).cfg
+    begin("temp")
+    cfg[temp] = "230,230"
+    send("restore")
+    assert cfg[temp] == "220,225", cfg[temp]
+    # V10-3: una edición de la otra variante después de registrar 230 se conserva, en las dos direcciones.
+    for i in (0, 1):
+        for active in (215, 230):
+            for action in ("back", "restore"):
+                FAKE.reset()
+                if i:
+                    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+                cfg = FAKE.preset(name).cfg
+                send("start", level="standard", filament=name)
+                send("reading", value=active)
+                parts = cfg[temp].split(",")
+                parts[1 - i] = "230"
+                cfg[temp] = ",".join(parts)
+                send(action)
+                want = ["220", "225"]
+                want[1 - i] = "230"
+                assert cfg[temp] == ",".join(want), (i, active, action, cfg[temp])
+    # V10-4: el tipo de extrusor de la calibración va en su origen; el de ahora, en Equipo actual.
+    for previous in (False, True):
+        for current in (False, True):
+            FAKE.reset()
+            FAKE.preset(name).cfg["filament_extruder_variant"] = '"Direct Drive Standard";"Bowden"'
+            FAKE.printer.cfg["printer_extruder_variant"] = '"Bowden"' if previous else '"Direct Drive Standard"'
+            FAKE.extruder = "Bowden" if previous else "Direct Drive"
+            begin("temp")
+            send("reading", value=215)
+            send("finish", name="Test", basic={})
+            FAKE.extruder = "Bowden" if current else "Direct Drive"
+            FAKE.printer.cfg["printer_extruder_variant"] = '"Bowden"' if current else '"Direct Drive Standard"'
+            text = send("ai_report", history=0)["text"]
+            origin = text.split("## Calibración hecha con\n")[1].split("\n")[0]
+            now = next(x for x in text.splitlines() if x.startswith("- Extrusor:"))
+            assert origin.endswith(" · Bowden" if previous else " · Directo"), origin
+            assert now.startswith("- Extrusor: " + ("Bowden" if current else "Directo")), now
+    FAKE.extruder = ValueError("sin extruder_type")          # Orca no da el tipo: no se infiere de la calibración
+    FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive Standard"'
+    text = send("ai_report", history=0)["text"]
+    assert "- Extrusor: Direct Drive Standard\n" in text.split("## Equipo actual")[1], text
+
+
+def check_audit_r11():
+    """Auditoría, revisión 11 (V11-1 a V11-4). Las pruebas escriben lo que hace Orca 2.5.4 (Plater.cpp):
+    MVS max(columna 0, 200) en todas y tiempo de capa 0; patrón de PA retracción al cambiar de capa y wipe a 0;
+    torre de PA tiempo de capa 1."""
+    name, temp, mvs, slow = "Conjure PLA Silk @K1", "nozzle_temperature", "filament_max_volumetric_speed", "slow_down_layer_time"
+    wipe, retract = "filament_wipe", "filament_retract_when_changing_layer"
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    def begin(*tests, high=False):
+        FAKE.reset()
+        if high:
+            FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+        cfg = FAKE.preset(name).cfg
+        cfg.update({mvs: "12,16", slow: "8", wipe: "1,1", retract: "1,1"})
+        send("start", level="custom", tests=list(tests), filament=name)
+        return cfg
+    aux = lambda cfg: (cfg[mvs], cfg[slow], cfg[wipe], cfg[retract])
+    clean = ("12,16", "8", "1,1", "1,1")
+    orca_test = {"mvs": {mvs: "200,200", slow: "0"}, "pa": {wipe: "0,0", retract: "0,0"}, "pa_tower": {slow: "1"}}
+    # V11-1: Atrás deshace la prueba que se deja, antes de pedir guardar; con y sin guardar, en las dos variantes.
+    for high in (False, True):
+        for test, writes in orca_test.items():
+            for confirm in (False, True):
+                cfg = begin("temp", test.split("_")[0], high=high)
+                send("reading", value=215)
+                _orca_saves()
+                send("check_saved")
+                cfg.update(writes)
+                screen = send("back")
+                if confirm:
+                    assert screen.get("save") and aux(cfg) == clean, (high, test, aux(cfg))
+                    _orca_saves()
+                    send("check_saved")
+                send("restore")
+                assert aux(cfg) == clean and cfg[temp] == "220,225", (high, test, confirm, aux(cfg), cfg[temp])
+    # Restaurar con la prueba pendiente también la deshace, aunque la columna 0 pase de 200.
+    FAKE.reset()
+    cfg = FAKE.preset(name).cfg
+    cfg.update({mvs: "250,16", slow: "8"})
+    send("start", level="custom", tests=["mvs"], filament=name)
+    cfg.update({mvs: "250,250", slow: "0"})
+    send("restore")
+    assert (cfg[mvs], cfg[slow]) == ("250,16", "8"), aux(cfg)
+    # V11-2: con el paso visible y sin prueba, una edición tuya no se toca en ningún paso.
+    for step in ("temp", "yolo", "mvs", "pa"):
+        cfg = begin(step)
+        cfg.update({temp: "235,225", mvs: "14,16", slow: "6"})
+        before = dict(cfg)
+        FAKE.commits = []
+        send("restore")
+        assert cfg == before and not FAKE.commits, (step, FAKE.commits)
+    # V11-3: con otro filamento seleccionado, el informe de la sesión no lleva sus valores.
+    for current in (None, "Generic PETG @K1", "variante"):          # mismo nombre con otra variante: tampoco
+        begin("temp")
+        send("reading", value=215)
+        if current == "variante":
+            FAKE.printer.cfg["printer_extruder_variant"] = '"Direct Drive High Flow"'
+        elif current:
+            FAKE.current = current
+        text = send("ai_report")["text"]
+        assert "215 °C" in text and "240 °C" not in text and ("## " + I18N["es"]["ai_live"] in text) != bool(current), text
+    # V11-4: el tipo de extrusor solo con un dato reconocido.
+    for kind, want in (("Bowden", "Bowden"), ("Direct Drive", "Directo"), (None, None), ("", None), ("  ", None),
+                       ("Otro", None), (ValueError("sin dato"), None)):
+        begin("temp")
+        send("reading", value=215)
+        send("finish", name="Test", basic={})
+        FAKE.extruder = kind
+        FAKE.preset(name).cfg["filament_extruder_variant"] = "Single"
+        FAKE.printer.cfg["printer_extruder_variant"] = "Standard"
+        text = send("ai_report", history=0)["text"].split("## Equipo actual")[-1]
+        line = next((x for x in text.splitlines() if x.startswith("- Extrusor:")), "")
+        assert (line.startswith("- Extrusor: " + want) if want else
+                not line.startswith(("- Extrusor: Directo", "- Extrusor: Bowden"))), (kind, line)
 
 
 def check_benchy():
@@ -1221,6 +2032,7 @@ def check_wizard_flow_picks():
     step, = talk({"action": "reading", "value": -5, "overrides": {}, "extra": {"picks": [-5]}})
     assert step["title"] == es["name_flow_pass2"] and step["multi"] is True
     doubt, = talk({"action": "reading", "value": -6, "overrides": {}, "extra": {"picks": [-6]}})
+    assert doubt.pop("pending")["extra"] == {"picks": [-6]}
     assert doubt == {"screen": "doubt", "text": es["doubt_q"].format(base="0.95", value="0.893"),
                      "same": "0.922", "clear": "0.893"}
     FAKE.commits = []
@@ -1661,7 +2473,7 @@ def check_wizard_problem():
 
     _, start = talk({"action": "ready"})
     shrink = I18N["es"]["k_filament_shrink"] + " 99 %"
-    assert start["history"] == [[date.today().isoformat(), "PLA chico", "K1", shrink]]
+    assert [r[:4] for r in start["history"]] == [[date.today().isoformat(), "PLA chico", "K1", shrink]]
     begin = sys.modules["orca"].host.preset.filament.begin_update
     begin(1, "Generic PETG @K1")
     FAKE.commits = []
@@ -2017,6 +2829,14 @@ if __name__ == "__main__":
     check_wizard_flow_picks()
     check_read_guide()
     check_wizard_printed_base()
+    check_audit_r3()
+    check_audit_r4()
+    check_audit_r6()
+    check_audit_r7()
+    check_audit_r8()
+    check_audit_r9()
+    check_audit_r10()
+    check_audit_r11()
     check_shrink_measures()
     check_benchy()
     check_test_cleanup()

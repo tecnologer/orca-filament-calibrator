@@ -29,6 +29,7 @@ Glosario:
 - límites (LIMITS): los rangos que Orca admite para cada ajuste; aviso (limit_*): una lectura dudosa.
 """
 import copy
+import hashlib
 import json
 import math
 import os
@@ -158,14 +159,41 @@ KEYS = [
 # ponytail: un cambio hecho antes de empezar la sesión no se detecta; habría que guardar la base al imprimir.
 REPORT_KEYS = [*KEYS, "filament_shrink"]       # todo lo que un paso calibra; la contracción vive en Basic information
 DRIFT_KEYS = {"shrink": REPORT_KEYS}
-DRIFT_TEXT = {"shrink": "drift_q_printed", "xy": "drift_q_printed_xy"}   # la pregunta es con qué se imprimió
+# En los pasos que miden una pieza la pregunta es con qué se imprimió, según la clave que cambió (V4-4).
+PRINTED_STEPS = ("shrink", "xy")
+PRINTED_TEXT = {"filament_shrink": "drift_q_printed", **dict.fromkeys(XY_KEYS, "drift_q_printed_xy")}
+
+
+def drift_text(step, keys, tr):
+    """(texto del aviso, ¿es la pregunta de con qué se imprimió?) para las claves que cambiaron."""
+    texts = dict.fromkeys(PRINTED_TEXT[k] for k in keys if k in PRINTED_TEXT) if step in PRINTED_STEPS else {}
+    return " ".join(tr[t] for t in texts) or tr["drift_text"], bool(texts)
+
+
+def drift_first(step, rows, xy):
+    """(filas, filas xy, ¿queda la pregunta de la pieza?) a preguntar ahora. Con qué se imprimió la pieza es otra
+    pregunta que qué ajustes reaplicar: si hay de las dos, primero los demás ajustes (V5-4)."""
+    other = [r for r in rows if r[0] not in PRINTED_TEXT] if step in PRINTED_STEPS else []
+    if other:                   # si no queda nada de la pieza, la segunda vuelta no pregunta
+        return other, [], True
+    return rows, xy, False
+
+
+def history_id(entry):
+    """Huella de una entrada del historial: identifica la que se mostró aunque cambie su posición."""
+    return hashlib.sha256(json.dumps(entry).encode()).hexdigest()[:16]
+
+
+def watched_keys(s):
+    """Lo que se vigila contra Orca: las claves de las pruebas, las del paso y todo lo ya calibrado, hasta guardar."""
+    return {*DRIFT_KEYS.get(s.step, KEYS), *s.calibrated}
 # Overrides de filamento que Orca deja en nil ("usa el de la impresora"): se leen y restauran como nil.
 NULLABLE = {"filament_retraction_length", "filament_retraction_speed"}
 # Se muestran para editar, pero solo se escriben si el usuario los cambia.
 OPTIONAL = {"filament_retraction_speed"}
 
 HISTORY_MAX = 30  # calibraciones guardadas en el historial
-HISTORY_FIELDS = ("guide", "kind", "bowden", "base", "undone", "drift")   # además de valores y lecturas: para exportar
+HISTORY_FIELDS = ("guide", "kind", "bowden", "base", "start", "undone", "drift")   # además de valores y lecturas: para exportar
 DEFAULT_CONFIG = {"show_tips": True}  # consejos abiertos por defecto; se cambia desde el wizard
 RETR_BASE = 0.4  # GCode.cpp: length = start + floor(max(0, z - 0.4)) * step
 MVS_MARGIN = 0.85  # 15 % de margen sobre el máximo medido (wiki: 10-20 %)
@@ -432,7 +460,7 @@ RETR_EDGE = 0.05   # mm: una medida tan cerca de un cambio de sección puede ser
 def _limit_shrink(reading, p, cur):
     """El cálculo se salió de 50-150 % y se limitó: queda error residual."""
     lo, hi = LIMITS["filament_shrink"]
-    return None if lo <= _shrink_raw(reading, cur) <= hi else "limit_shrink"
+    return None if lo <= _shrink_raw(reading, cur, p) <= hi else "limit_shrink"
 
 
 def _limit_retraction(reading, p, cur):
@@ -588,14 +616,18 @@ def _bed_values(reading, cur, p):
     return {temp_key: str(t), initial_key: str(int(round(i)))}
 
 
-def _shrink_raw(reading, cur):
-    return dec(first_float(cur.get("filament_shrink"), 100)) * dec(reading) / 100
+def _shrink_raw(reading, cur, p):
+    """Base × lectura / 100; con las dos medidas, base × real / modelo sin el cociente intermedio (revisión 3, R7)."""
+    base = dec(first_float(cur.get("filament_shrink"), 100))
+    if "real" in p:
+        return base * dec(p["real"]) / dec(p["model"])
+    return base * dec(reading) / 100
 
 
 def _shrink_values(reading, cur, p):
     """Orca escala la pieza por 1/contracción: la nueva absorbe el error medido."""
     lo, hi = LIMITS["filament_shrink"]
-    return {"filament_shrink": fmt(dround(min(hi, max(lo, _shrink_raw(reading, cur))), 2))}
+    return {"filament_shrink": fmt(dround(min(hi, max(lo, _shrink_raw(reading, cur, p))), 2))}
 
 
 # Orca genera YOLO y MVS con la columna 0 del flujo (Plater.cpp 17279 y 17788, v2.5.4): flow0. Al laminar
@@ -641,16 +673,17 @@ def _ratio_text(e):
     return "" if flow0 in (None, flow) else f" × {_n(flow)} / {_n(flow0)}"
 
 
-def _limited(raw, out, unit, note, tr):
-    """'= out unit', o '= raw → out unit (por qué)' si un límite cambió el resultado (auditoría 2.3)."""
-    if dec(raw) == dec(out):
+def _limited(raw, rounded, out, unit, note, tr):
+    """'= out unit', o '= raw → out unit (por qué)' si un límite cambió el resultado (auditoría 2.3).
+    `rounded`: raw redondeado como el paso; si ya da `out`, solo hubo redondeo (revisión 3, R6)."""
+    if dec(rounded) == dec(out):
         return f"= {out}{unit}"
     return f"= {_n(raw)} → {out}{unit} ({tr[note]})"
 
 
 def _offset_text(e, tr, main, initial, key):
     raw = float(e["reading"]) + (float(initial) - float(main))    # sin primera capa: TypeError, sin fórmula
-    return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) {_limited(raw, e['computed'][key], ' °C', 'f_floor', tr)}"
+    return f"{tr['k_' + key]}: {_n(e['reading'])} + ({_n(initial)} − {_n(main)}) {_limited(raw, int(round(raw)), e['computed'][key], ' °C', 'f_floor', tr)}"
 
 
 def _formula_retraction(e, tr):
@@ -661,6 +694,15 @@ def _formula_retraction(e, tr):
     where = tr["f_section"].format(z=_n(z), z0=_n(tower[i][0]))
     return (f"{_n(p['start'])} + {min(i, len(tower) - 2)} × {_n(p['step'])}"
             f" = {e['computed']['filament_retraction_length']} mm ({where})")
+
+
+def _formula_shrink(e, tr):
+    """Con las dos medidas, la operación que se hace (base × real / modelo); sin ellas, la lectura en % (V4-5)."""
+    x = e["extra"]
+    over = f"{x['real']} / {x['model']}" if "real" in x else f"{_n(e['reading'])} / 100"
+    raw = _shrink_raw(e["reading"], e["before"], x)
+    return (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {over} "
+            + _limited(raw, dround(raw, 2), e["computed"]["filament_shrink"], " %", "f_cap", tr))
 
 
 def _formula_temp(e, tr):
@@ -690,8 +732,7 @@ FORMULAS = {
     "mvs": lambda e, tr: (f"({_n(e['params']['start'])} + {_n(e['reading'])} × {_n(e['params']['step'])}){_ratio_text(e)}"
                           f" × {_n(MVS_MARGIN)} = {e['computed']['filament_max_volumetric_speed']} mm³/s"),
     "retraction": _formula_retraction,
-    "shrink": lambda e, tr: (f"{_n(first_float(e['before'].get('filament_shrink'), 100))} % × {_n(e['reading'])} / 100 "
-                             + _limited(_shrink_raw(e["reading"], e["before"]), e["computed"]["filament_shrink"], " %", "f_cap", tr)),
+    "shrink": _formula_shrink,
     "temp": _formula_temp,
     "bed": _formula_bed,
     "xy": _formula_xy,
@@ -797,11 +838,54 @@ TEST_WRITES = {
 TEST_TOUCHED = sorted({k for keys in TEST_WRITES.values() for k in keys})
 
 
-def test_cleanup(step, snapshot, values, index):
+def undo_column(live, snap, index, value=None, test=None):
+    """`live` con lo que puso la prueba vuelto a `snap`, y la columna activa a `value` si se da.
+    Orca pone el mismo valor en todas las columnas. `test`: ese valor (test_marks), y cuenta solo si la activa lo
+    tiene: si no, la prueba no corrió y una columna igual es del usuario (V9-1, V10-2). Una columna con el valor de
+    la prueba es de la prueba; con otro, del usuario (V6-1, V7-3, V8-3, V11-2)."""
+    cols, old = str(snap if live is None else live).split(","), str(snap).split(",")
+    if len(cols) != len(old):       # Orca deja slow_down_layer_time en una sola columna: es de la prueba
+        cols = old
+    index = index if index < len(cols) else 0      # un escalar es una sola columna
+    if cols[index] != test:
+        test = None
+    # ponytail: si la activa también tiene el valor de la prueba (torre, o el usuario puso lo mismo en las dos),
+    # una inactiva igual se toma por la prueba; preguntar si hiciera falta distinguirlo.
+    out = [o if c == test else c for c, o in zip(cols, old)]
+    if value is not None:
+        out[index] = value
+    return ",".join(out)
+
+
+def test_cleanup(step, snapshot, values, index, live, marks=None):
     """Valores crudos que deshacen lo que la prueba de `step` puso en el filamento: el de antes de la
-    calibración y, si la sesión calibró la clave, con su valor en la columna de la variante activa."""
-    return {k: variant_set(snapshot[k], index, values[k]) if k in values and k in KEYS else snapshot[k]
+    calibración y, si la sesión calibró la clave, su valor. `marks`: lo que se sabe que puso la prueba."""
+    return {k: undo_column(live.get(k), snapshot[k], index, values[k] if k in values and k in KEYS else None,
+                           (marks or {}).get(k))
             for k in TEST_WRITES.get(step, ()) if snapshot.get(k) is not None}
+
+
+ORCA_TEST_VALUES = {   # lo que escribe cada prueba de Orca (Plater.cpp 2.5.4: calib_temp, calib_max_vol_speed, _calib_pa_*)
+    "temp": lambda s: dict.fromkeys(TEST_WRITES["temp"], fmt(step_params("temp", s.bowden, s.start, s.kind)["start"])),
+    "mvs": lambda s: {"filament_max_volumetric_speed": fmt(max(first_float(variant_get(
+        s.snapshot.get("filament_max_volumetric_speed"), 0)), 200.0)), "slow_down_layer_time": "0"},
+    "pa": lambda s: {"filament_retract_when_changing_layer": "0", "filament_wipe": "0",   # patrón
+                     "slow_down_layer_time": "1"},                                          # torre
+}
+
+
+def test_marks(s, step):
+    """Lo que pone la prueba pendiente de `step`, en todas las columnas (aunque coincida con la activa: V8-3).
+    Ya registrada, su limpieza está hecha y el valor no es marca: puede ser el resultado (V10-3)."""
+    return ORCA_TEST_VALUES[step](s) if step in ORCA_TEST_VALUES else {}
+
+
+def restore_raw(s, live, index):
+    """Lo que Restaurar escribe en crudo: lo que puso la prueba pendiente (las registradas y las dejadas con Atrás
+    ya se deshicieron: V10-1, V11-1) y la columna activa de lo calibrado. Nada más (V9-2, V11-2)."""
+    marks = test_marks(s, s.step)
+    return {k: u for k, v in s.snapshot.items() if v is not None and (u := undo_column(
+        live[k], v, index, variant_get(v, index) if k in s.values else None, marks.get(k))) != live[k]}
 
 
 UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow", "launched")  # lo que Atrás restaura
@@ -829,10 +913,15 @@ class Session:
     unsaved: bool = False                           # el filamento tiene cambios sin guardar: guardar antes de otra prueba
     launched: dict = field(default_factory=dict)    # paso -> columna 0 del flujo cuando el plugin generó su prueba
     xy_base: dict = field(default_factory=dict)     # compensación XY del proceso al mostrar el paso xy
+    start: dict = field(default_factory=dict)       # la base al empezar: elegir "current" cambia `base`, no esto
+    copy: str = ""                                  # otro nombre que el usuario confirmó (la copia de un preset de sistema)
+    origin: str = ""                                # impresora y variante al empezar: la columna depende de ellas
 
     def __post_init__(self):
         if not self.steps:
             self.steps = list(LEVELS[self.level])
+        if not self.start:      # sesión nueva, o de antes de 0.2.6: lo mejor que se sabe
+            self.start = dict(self.base)
 
     @property
     def done(self):
@@ -1048,10 +1137,24 @@ I18N = {
         "btn_resume": "Continuar",
         "btn_new": "Empezar de nuevo",
         "printed_title": "¿Con cuál imprimiste la pieza?",
-        "printed_col": "Al empezar",
-        "printed_use_session": "Con el de al empezar",
+        "printed_col": "De la calibración",
+        "printed_use_session": "Con el de la calibración",
         "printed_use_current": "Con el actual",
         "drift_title": "Valores descartados",
+        "target_title": "¿Es el filamento de la calibración?",
+        "origin_title": "¿En qué impresora y variante?",
+        "origin_q": "Esta calibración se empezó con una versión anterior del plugin, que no guardaba la impresora ni la variante del extrusor. Ahora está activa «{now}». No escribí nada. Si la calibración es de «{now}», sigue; si no, cambia la impresora o la variante en Orca.",
+        "origin_yes": "Es de «{now}»: seguir",
+        "target_cancel": "No escribir nada",
+        "reapply_q": "Esta calibración se hizo con «{origin}» y ahora está activa «{now}». Si la aplicas, se escribe en «{filament}» para «{now}»: {values}. Todavía no escribí nada.",
+        "reapply_q_old": "Esta calibración es de una versión anterior que no guardaba la impresora ni la variante. Si la aplicas, se escribe en «{filament}» para «{now}»: {values}. Todavía no escribí nada.",
+        "reapply_yes": "Aplicar en «{now}»",
+        "err_history_missing": "El filamento «{filament}» de esa calibración ya no está en Orca. No cambié nada.",
+        "err_history_changed": "Esa calibración cambió o se borró del historial desde que la elegiste. No cambié nada: vuelve a elegirla.",
+        "target_q": "En Orca está activo «{active}», pero esta calibración escribe en «{filament}». No escribí nada. Si «{active}» es la copia que acabas de guardar de «{filament}», sigue en ella; si no, elige «{filament}» en Orca.",
+        "target_yes": "Es mi copia: seguir en «{active}»",
+        "target_no": "No: elegiré «{filament}»",
+        "err_other_origin": "Desde que empezó la calibración cambió la impresora o la variante del extrusor: ahora es «{now}» y la calibración es de «{origin}». No escribí nada: vuelve a «{origin}» en Orca y vuelve a intentarlo.",
         "drift_q_printed": "La contracción de tu perfil cambió desde que empezaste. El cálculo depende de con cuál se imprimió la pieza: elige esa.",
         "drift_q_printed_xy": "La compensación X-Y de tu perfil de proceso cambió desde que se mostró este paso. El cálculo depende de con cuál se imprimió el cubo: elige esa.",
         "drift_text": "Los valores de los pasos anteriores no están en tu perfil actual; probablemente se descartaron al crear la prueba (Orca pregunta si conservar los cambios sin guardar). ¿Cuáles quieres usar para seguir?",
@@ -1077,6 +1180,9 @@ I18N = {
         "ai_old": "Esta calibración la guardó una versión anterior del plugin: solo quedan los valores finales, sin las pruebas ni las lecturas.",
         "ai_value": "Valor guardado",
         "ai_equipment": "Equipo",
+        "ai_equipment_now": "Equipo actual",
+        "ai_origin": "Calibración hecha con",
+        "ai_origin_none": "No se guardó: la calibración es de una versión anterior del plugin.",
         "ai_printer": "Impresora",
         "ai_nozzle": "Boquilla",
         "ai_extruder": "Extrusor",
@@ -1393,10 +1499,24 @@ I18N = {
         "btn_resume": "Resume",
         "btn_new": "Start over",
         "printed_title": "Which one did you print with?",
-        "printed_col": "When you started",
-        "printed_use_session": "With the one from the start",
+        "printed_col": "From the calibration",
+        "printed_use_session": "With the calibration's one",
         "printed_use_current": "With the current one",
         "drift_title": "Discarded values",
+        "target_title": "Is this the calibration's filament?",
+        "origin_title": "Which printer and variant?",
+        "origin_q": "This calibration was started with an older version of the plugin, which did not store the printer or the extruder variant. «{now}» is active now. Nothing was written. If the calibration is for «{now}», continue; if not, change the printer or the variant in Orca.",
+        "origin_yes": "It is for «{now}»: continue",
+        "target_cancel": "Do not write anything",
+        "reapply_q": "This calibration was made with «{origin}» and «{now}» is active now. If you apply it, this is written to «{filament}» for «{now}»: {values}. Nothing was written yet.",
+        "reapply_q_old": "This calibration is from an older version that did not store the printer or the variant. If you apply it, this is written to «{filament}» for «{now}»: {values}. Nothing was written yet.",
+        "reapply_yes": "Apply to «{now}»",
+        "err_history_missing": "The filament «{filament}» of that calibration is no longer in Orca. Nothing was changed.",
+        "err_history_changed": "That calibration changed or was removed from the history since you picked it. Nothing was changed: pick it again.",
+        "target_q": "Orca has «{active}» active, but this calibration writes to «{filament}». Nothing was written. If «{active}» is the copy you just saved of «{filament}», continue with it; if not, select «{filament}» in Orca.",
+        "target_yes": "It is my copy: continue with «{active}»",
+        "target_no": "No: I will select «{filament}»",
+        "err_other_origin": "The printer or the extruder variant changed since the calibration started: it is now «{now}» and the calibration is for «{origin}». Nothing was written: switch back to «{origin}» in Orca and try again.",
         "drift_q_printed": "The shrinkage in your profile changed since you started. The result depends on which one the part was printed with: pick that one.",
         "drift_q_printed_xy": "The X-Y compensation in your process profile changed since this step was shown. The result depends on which one the cube was printed with: pick that one.",
         "drift_text": "The values from earlier steps are not in your current profile; they were probably discarded when the test was created (Orca asks whether to keep unsaved changes). Which ones do you want to continue with?",
@@ -1422,6 +1542,9 @@ I18N = {
         "ai_old": "An older version of the plugin saved this calibration: only the final values are left, without the tests or readings.",
         "ai_value": "Saved value",
         "ai_equipment": "Setup",
+        "ai_equipment_now": "Current setup",
+        "ai_origin": "Calibrated with",
+        "ai_origin_none": "Not saved: an earlier version of the plugin saved this calibration.",
         "ai_printer": "Printer",
         "ai_nozzle": "Nozzle",
         "ai_extruder": "Extruder",
@@ -1738,10 +1861,24 @@ I18N = {
         "btn_resume": "Continuar",
         "btn_new": "Começar de novo",
         "printed_title": "Com qual você imprimiu a peça?",
-        "printed_col": "Ao começar",
-        "printed_use_session": "Com o do começo",
+        "printed_col": "Da calibração",
+        "printed_use_session": "Com o da calibração",
         "printed_use_current": "Com o atual",
         "drift_title": "Valores descartados",
+        "target_title": "É o filamento da calibração?",
+        "origin_title": "Em qual impressora e variante?",
+        "origin_q": "Esta calibração foi iniciada com uma versão anterior do plugin, que não guardava a impressora nem a variante do extrusor. Agora está ativa «{now}». Nada foi escrito. Se a calibração é de «{now}», continue; se não, mude a impressora ou a variante no Orca.",
+        "origin_yes": "É de «{now}»: continuar",
+        "target_cancel": "Não escrever nada",
+        "reapply_q": "Esta calibração foi feita com «{origin}» e agora está ativa «{now}». Se você aplicá-la, isto é escrito em «{filament}» para «{now}»: {values}. Nada foi escrito ainda.",
+        "reapply_q_old": "Esta calibração é de uma versão anterior que não guardava a impressora nem a variante. Se você aplicá-la, isto é escrito em «{filament}» para «{now}»: {values}. Nada foi escrito ainda.",
+        "reapply_yes": "Aplicar em «{now}»",
+        "err_history_missing": "O filamento «{filament}» dessa calibração não está mais no Orca. Nada foi alterado.",
+        "err_history_changed": "Essa calibração mudou ou foi removida do histórico desde que você a escolheu. Nada foi alterado: escolha-a de novo.",
+        "target_q": "No Orca está ativo «{active}», mas esta calibração escreve em «{filament}». Nada foi escrito. Se «{active}» é a cópia que você acabou de salvar de «{filament}», continue nela; se não, escolha «{filament}» no Orca.",
+        "target_yes": "É minha cópia: continuar em «{active}»",
+        "target_no": "Não: vou escolher «{filament}»",
+        "err_other_origin": "Desde que a calibração começou, a impressora ou a variante do extrusor mudou: agora é «{now}» e a calibração é de «{origin}». Nada foi escrito: volte para «{origin}» no Orca e tente de novo.",
         "drift_q_printed": "A contração do seu perfil mudou desde que você começou. O cálculo depende de com qual a peça foi impressa: escolha essa.",
         "drift_q_printed_xy": "A compensação XY do seu perfil de processo mudou desde que esta etapa foi mostrada. O cálculo depende de com qual o cubo foi impresso: escolha essa.",
         "drift_text": "Os valores das etapas anteriores não estão no seu perfil atual; provavelmente foram descartados ao criar o teste (o Orca pergunta se deve manter as alterações não salvas). Quais você quer usar para continuar?",
@@ -1767,6 +1904,9 @@ I18N = {
         "ai_old": "Uma versão anterior do plugin salvou esta calibração: só restam os valores finais, sem os testes nem as leituras.",
         "ai_value": "Valor salvo",
         "ai_equipment": "Equipamento",
+        "ai_equipment_now": "Equipamento atual",
+        "ai_origin": "Calibração feita com",
+        "ai_origin_none": "Não foi salvo: a calibração é de uma versão anterior do plugin.",
         "ai_printer": "Impressora",
         "ai_nozzle": "Bico",
         "ai_extruder": "Extrusora",
@@ -2118,6 +2258,7 @@ def _ai_filament(data, tr):
     """Al empezar y ahora; sin `base` (historial de 0.2.4 y anteriores) solo lo que se guardó."""
     base = data.get("base")
     now = {**(base or {}), **(data.get("values") or {})}
+    base = data.get("start") or base        # 0.2.6+: la de al empezar, aunque luego se adoptara un valor de Orca
     def cell(d, k):
         return "-" if d.get(k) in (None, "") else show_value(k, d[k], tr)
     if base is None:
@@ -2132,10 +2273,20 @@ def _ai_filament(data, tr):
 HOST_RE = re.compile(r"\s*\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 
 
+def _ai_origin(data, tr, equipment):
+    """Una entrada del historial: con qué impresora y variante se calibró, y el equipo pasa a ser el de ahora (V9-4)."""
+    if "date" not in data:
+        return equipment
+    origin = HOST_RE.sub("", data.get("origin") or data.get("printer") or "").strip()
+    if origin and data.get("bowden") is not None:
+        origin += " · " + tr["ai_bowden" if data["bowden"] else "ai_direct"]
+    return [f"## {tr['ai_origin']}", f"- {origin or tr['ai_origin_none']}", "", f"## {tr['ai_equipment_now']}", *equipment[1:]]
+
+
 def _ai_equipment(info, printer, data, tr):
     name, cfg = printer
     model, nozzle, variant = (clean(cfg.get(k)) or "-" for k in AI_PRINTER_KEYS)
-    bowden = data.get("bowden")
+    bowden = {**data, **cfg}.get("bowden")         # el de ahora si se da (historial: V10-4)
     extruder = [tr["ai_bowden" if bowden else "ai_direct"]] if bowden is not None else []
     extruder += [variant] if variant != "-" else []
     return [f"## {tr['ai_equipment']}", f"- {tr['ai_printer']}: {HOST_RE.sub('', name).strip() or '-'} ({model})",
@@ -2169,7 +2320,7 @@ def ai_report(info, printer, data, tr, live=None):
     `data`: una sesión (asdict) o una entrada del historial; `live`: las KEYS del perfil en Orca ahora, o None.
     Solo lleva claves de calibración: nada de hosts ni cuentas."""
     kind = f" ({data['kind']})" if data.get("kind") else ""
-    lines = [*_ai_intro(data, tr), *_ai_equipment(info, printer, data, tr),
+    lines = [*_ai_intro(data, tr), *_ai_origin(data, tr, _ai_equipment(info, printer, data, tr)),
              f"## {tr['ai_filament']}: {data.get('filament') or '-'}{kind}", *_ai_filament(data, tr), ""]
     for key, title in (("readings", "ai_tests"), ("undone", "ai_undone")):
         if data.get(key):
@@ -2381,7 +2532,8 @@ def filament_base(preset, i, printer, keys=KEYS):
 
 def show_value(k, v, tr):
     """Valor con su unidad para mostrar; nil es "valor de la impresora"."""
-    return tr["printer_value"] if v == "nil" else f"{v} {UNITS.get(k, '')}".strip()
+    unit = UNITS.get(k, "")    # la contracción llega serializada como "97%": la unidad una sola vez
+    return tr["printer_value"] if v == "nil" else f"{str(v).removesuffix(unit)} {unit}".strip()
 
 
 def describe(values, tr):
@@ -2552,7 +2704,7 @@ button.danger{background:var(--err);border-color:var(--err)}
 .notice.warn{border:2px solid var(--warn-ink);background:color-mix(in srgb,var(--warn) 14%,transparent);font-weight:600;padding:12px}
 .sym{border:0;padding:0 0 0 12px;margin:4px 0 0}.sym legend{font-weight:600;margin-top:8px}
 .src{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px}.src code{overflow-wrap:anywhere}
-.bpart{border:0;border-top:1px solid var(--orca-border);padding:8px 0 0;margin:8px 0 0}.bpart legend{font-weight:600;padding:0}.bopts{display:flex;gap:16px;flex-wrap:wrap}
+.bpart{border:0;padding:0;margin:20px 0 0}.bpart legend{font-weight:600;padding:0}.bpart p{margin:2px 0 0}.bpart .chips{margin-top:8px}
 .symopt{display:flex;align-items:flex-start;margin-top:6px;cursor:pointer}.symopt input{margin:4px 8px 0 0;flex:none}
 .sub{border:0;padding:0 0 0 24px;margin:2px 0 0}.sub legend{padding:0;margin-top:4px;font-weight:400;color:var(--orca-muted)}.sub:disabled{opacity:.5}
 .hist{list-style:none;margin:0;padding:0 12px 8px}
@@ -2674,7 +2826,7 @@ function viewStart(m){
   h+=`</fieldset><div class="actions"><div class="end"><button onclick="startRun()">${esc(T.btn_start)}</button></div></div>`;
   if(m.history.length){
     h+=`<details class="tip history"><summary>${ICON_INFO}<span>${esc(T.history)} (${m.history.length})</span>${CHEVRON}</summary><ul class="hist">`;
-    h+=m.history.map((r,i)=>`<li><div class="hist-info"><b id="hist-${i}">${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><div class="hist-act"><button class="secondary" aria-describedby="hist-${i}" onclick="send('reapply',{index:${i}})">${esc(T.btn_reapply)}</button>${aiBtn(`,history:${i}`,`hist-${i}`)}</div></li>`).join("");
+    h+=m.history.map((r,i)=>`<li><div class="hist-info"><b id="hist-${i}">${esc(r[1])}</b><span class="help">${esc(r[0])}${r[2]?" · "+esc(r[2]):""}</span><span class="help">${esc(r[3])}</span></div><div class="hist-act"><button class="secondary" aria-describedby="hist-${i}" onclick="send('reapply',{index:${i},id:${esc(JSON.stringify(r[4]))}})">${esc(T.btn_reapply)}</button>${aiBtn(`,history:${i},id:${esc(JSON.stringify(r[4]))}`,`hist-${i}`)}</div></li>`).join("");
     h+=`</ul><div class="diag" id="ai"></div></details>`;
   }
   return h;
@@ -2696,8 +2848,8 @@ function viewBenchy(m){
     +m.sources.map(([n,u],i)=>`<div class="src"><span>${esc(n)}: <code id="src-${i}">${esc(u)}</code></span><button class="secondary" onclick="copySrc(${i})">${esc(T.btn_copy)}</button></div>`).join("")
     +`<p class="help" id="src-s" role="status"></p></section><section class="card">${H2(T.benchy_print_title)}<p style="margin:0">${esc(T.benchy_print)}</p></section>`
     +`<section class="card">${H2(T.benchy_check_title)}<p class="help">${esc(T.benchy_unsure_help)}</p>`
-    +m.parts.map(([k,n,look,ok])=>`<fieldset class="bpart"><legend>${esc(n)}</legend><p class="help">${esc(look)} ${esc(ok)}</p><div class="bopts">`
-      +["ok","bad","unsure"].map(v=>`<label class="symopt"><input type="radio" name="b-${esc(k)}" value="${v}"><span>${esc(T["benchy_"+v+"_label"])}</span></label>`).join("")+`</div></fieldset>`).join("")+`</section>`;
+    +m.parts.map(([k,n,look,ok])=>`<fieldset class="bpart" aria-describedby="bl-${esc(k)} bk-${esc(k)}"><legend>${esc(n)}</legend><p id="bl-${esc(k)}">${esc(look)}</p><p class="help" id="bk-${esc(k)}">${esc(ok)}</p><div class="chips">`
+      +["ok","bad","unsure"].map(v=>`<label class="chip"><input type="radio" name="b-${esc(k)}" value="${v}"><span>${esc(T["benchy_"+v+"_label"])}</span></label>`).join("")+`</div></fieldset>`).join("")+`</section>`;
   return h+`<div class="actions"><button class="secondary" onclick="send('reset')">${esc(T.btn_cancel)}</button><div class="end"><button onclick="benchyDone(${esc(JSON.stringify({parts:m.parts.map(p=>p[0]),filament:m.filament}))})">${esc(T.btn_benchy_done)}</button></div></div>`;
 }
 function copySrc(i){const t=$("src-"+i).textContent;clip(t,()=>{$("src-s").textContent=T.url_copied;},()=>{getSelection().selectAllChildren($("src-"+i));});}
@@ -2850,10 +3002,10 @@ function overrides(){
   });
   return ok?o:null;
 }
-function submitReading(doubt){
+function submitReading(){
   const o=overrides();
   if(o===null){document.querySelector('#preview-v input[aria-invalid=true]').focus();return;}
-  if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:Object.assign(extra(),doubt?{doubt}:{})});
+  if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:extra()});
   else if(last.xy&&!validOuter(false))document.querySelector('#o[aria-invalid=true],#oy[aria-invalid=true]').focus();
   else (last.choices||(last.plates&&!plateOf())?document.querySelector('input[name=r],input[name=plate]'):$("r")).focus();
 }
@@ -2865,10 +3017,16 @@ function askCancel(){
   $("no").focus();
 }
 // La pasada fina contradice a la gruesa: se reenvía la lectura con la respuesta.
+// Reenvía la lectura que la causó (m.pending): sirve también tras el aviso de cambios, sin la pantalla del paso.
+let DOUBT=null;
+function answerDoubt(k){send(DOUBT.action,Object.assign({},DOUBT,{extra:Object.assign({},DOUBT.extra,{doubt:k})}));}
 function showDoubt(m){
+  DOUBT=m.pending;
+  const onStep=!!$("next");     // sobre el paso: Escape vuelve a los bloques marcados; si no, al paso
+  if(!onStep){last=m;$("app").innerHTML=header(T.name_flow_pass2)+`<div id="confirm"></div>`;}
   OPENER=$("next");
-  const b=(k,v,c)=>`<button${c} onclick="submitReading('${k}')">${esc(T["btn_doubt_"+k].replace("{v}",v))}</button>`;
-  $("confirm").innerHTML=`<div class="confirm ask" role="alertdialog" aria-label="${esc(m.text)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(m.text)}</p><div class="doubt">${b("same",m.same,"")}${b("clear",m.clear,' class="secondary"')}${b("unsure",m.same,' class="secondary"')}</div></div>`;
+  const b=(k,v,c)=>`<button${c} onclick="answerDoubt('${k}')">${esc(T["btn_doubt_"+k].replace("{v}",v))}</button>`;
+  $("confirm").innerHTML=`<div class="confirm ask" role="alertdialog" aria-label="${esc(m.text)}" onkeydown="if(event.key==='Escape')${onStep?"closeConfirm()":"send('resume')"}"><p>${esc(m.text)}</p><div class="doubt">${b("same",m.same,"")}${b("clear",m.clear,' class="secondary"')}${b("unsure",m.same,' class="secondary"')}</div></div>`;
   $("confirm").querySelector("button").focus();
 }
 // Ajuste / actual en Orca / resultado de la calibración (paso que lo calibró).
@@ -2882,6 +3040,12 @@ function viewDrift(m){
   const p=m.printed;   // la pregunta es con qué se imprimió la pieza, no qué se descartó
   return header(p?T.printed_title:T.drift_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(m.text||T.drift_text)}</span></div><section class="card">${driftTable(m.rows,p&&T.printed_col)}${p?"":`<p class="help">${esc(T.drift_kept)}</p>`}</section>`
     +`<div class="actions"><button class="secondary" onclick="resolveDrift('current')">${esc(p?T.printed_use_current:T.drift_use_current)}</button><div class="end"><button onclick="resolveDrift('session')">${esc(p?T.printed_use_session:T.drift_use_session)}</button></div></div>`;
+}
+let TARGET=null;   // la acción que se paró: con «es mi copia» se reenvía con ese nombre
+function viewTarget(m){
+  TARGET=m;
+  return header(m.title||T.target_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(m.text)}</span></div>`
+    +`<div class="actions"><button class="secondary" onclick="send('resume')">${esc(m.no)}</button><div class="end"><button onclick="send(TARGET.pending.action,Object.assign({},TARGET.pending,{[TARGET.key]:TARGET.active}))">${esc(m.yes)}</button></div></div>`;
 }
 function resolveDrift(choice){send(PENDING.action,Object.assign({},PENDING,{drift:choice}));}
 function viewSummary(m){
@@ -2976,7 +3140,7 @@ function showDiag(t){
   const manual=()=>{box.innerHTML=`<label for="diag-t" class="help">${esc(T.diag_manual)}</label><textarea id="diag-t" readonly rows="8">${esc(t)}</textarea>`;const a=$("diag-t");a.focus();a.select();};
   clip(t,ok,manual);
 }
-const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone,drift:viewDrift,benchy:viewBenchy,benchy_result:viewBenchyResult};
+const VIEWS={start:viewStart,resume:viewResume,step:viewStep,summary:viewSummary,done:viewDone,drift:viewDrift,target:viewTarget,benchy:viewBenchy,benchy_result:viewBenchyResult};
 function render(m){
   if(m.screen==="i18n"){T=m.t;TIPS=m.tips!==false;DOCKED=m.docked===true;document.title=T.title;document.documentElement.lang=m.lang||"en";return;}
   if(m.screen==="diagnostic"){showDiag(m.text);return;}
@@ -3186,6 +3350,16 @@ if orca is not None:
         def _history_file(self):
             return Path(orca.host.plugin.storage()) / "history.json"
 
+        def _history_entry(self, msg, tr):
+            """La entrada que se mostró: por su id, que no cambia si otra calibración se guarda antes (V8-2)."""
+            history = self._history()
+            if "id" not in msg:                     # sin id (mensajes de antes): la posición
+                return history[int(msg["index"])]
+            entry = next((e for e in history if history_id(e) == msg["id"]), None)
+            if entry is None:
+                raise ValueError(tr["err_history_changed"])
+            return entry
+
         def _history(self):
             """Calibraciones terminadas, la más reciente primero. Archivo dañado -> vacío."""
             try:
@@ -3200,7 +3374,8 @@ if orca is not None:
             except Exception:
                 printer = ""
             # Lo que se escribió de verdad (con lo editado en el resumen) y las lecturas que lo explican.
-            entry = {"date": date.today().isoformat(), "filament": s.filament, "name": name, "printer": printer,
+            entry = {"date": date.today().isoformat(), "filament": s.copy or s.filament, "name": name, "printer": printer,
+                     "origin": s.origin,
                      "values": applied, "readings": [{k: v for k, v in r.items() if k != "undo"} for r in s.readings],
                      **{k: getattr(s, k) for k in HISTORY_FIELDS}}
             # ponytail: tope fijo; si alguien necesita más, paginar.
@@ -3250,10 +3425,10 @@ if orca is not None:
             self.on_message({"action": "panel_closed"})
 
         # -- lectura y escritura de presets (worker) -------------------------
-        def _variant(self, slot, tr):
-            """(preset del slot, columna de la variante activa)."""
+        def _variant(self, slot, tr, preset=None):
+            """(preset del slot, o `preset`, y la columna de la variante activa de la impresora)."""
             bundle = orca.host.preset_bundle()
-            preset = bundle.current_filament_presets()[slot - 1]
+            preset = preset or bundle.current_filament_presets()[slot - 1]
             i = variant_index(preset.config_value("filament_extruder_variant"),
                               bundle.current_printer_preset().config_value("printer_extruder_variant"))
             if i is None:
@@ -3270,10 +3445,7 @@ if orca is not None:
                     base[key] = basic_display(key, bundle.full_config_value(key))
                 except Exception:
                     pass
-            try:
-                bowden = "bowden" in str(bundle.full_config_value("extruder_type")).lower()
-            except Exception:
-                bowden = False
+            bowden = bool(self._bowden(bundle))
             try:
                 ftype = clean(bundle.full_config_value("filament_type"))
             except Exception:
@@ -3312,6 +3484,40 @@ if orca is not None:
             """Escribe en el filamento de la sesión: queda sin guardar hasta que el usuario lo guarde."""
             self._apply(s.slot, values, tr, raw)
             s.unsaved = True
+
+        def _check_target(self, s, msg, tr):
+            """True si se puede escribir: el slot tiene el destino de la sesión, con su impresora y variante.
+            Otro nombre solo si el usuario confirma que es su copia (Guardar de un preset de sistema pide otro
+            nombre): parecerse no basta (V5-1). Otra impresora o variante: ValueError (V5-2)."""
+            name = orca.host.preset_bundle().current_filament_preset_names()[s.slot - 1]
+            target = s.copy or s.filament
+            if name != target and msg.get("adopt") != name:
+                self._ask(msg, "adopt", name, tr["target_q"].format(active=name, filament=target),
+                          tr["target_yes"].format(active=name), tr["target_no"].format(filament=target), tr["target_title"])
+                return False
+            origin = self._origin(s.slot, tr)
+            if not s.origin and msg.get("origin") != origin:    # sesión de antes de 0.2.6: no se sabe (V7-5)
+                self._ask(msg, "origin", origin, tr["origin_q"].format(now=origin), tr["origin_yes"].format(now=origin),
+                          tr["target_cancel"], tr["origin_title"])
+                return False
+            if s.origin and origin != s.origin:
+                raise ValueError(tr["err_other_origin"].format(now=origin, origin=s.origin))
+            if (name, origin) != (target, s.origin):
+                s.copy, s.origin = name, origin
+                self._save(s)
+            return True
+
+        def _ask(self, msg, key, value, text, yes, no, title):
+            """Pantalla de confirmación: «sí» reenvía la acción parada con `key` = `value`; «no» no escribe nada."""
+            self._post({"screen": "target", "key": key, "active": value, "pending": {k: v for k, v in msg.items() if k != "view"},
+                        "title": title, "text": text, "yes": yes, "no": no})
+
+        def _origin(self, slot, tr, preset=None):
+            """Impresora y variante del extrusor: de ellas depende la columna en que se escribe."""
+            preset, i = self._variant(slot, tr, preset)
+            names = _strings(preset.config_value("filament_extruder_variant"))
+            printer = orca.host.preset_bundle().current_printer_preset().name
+            return printer + (f" · {names[i]}" if len(names) > 1 else "")
 
         def _filament(self, s):
             return orca.host.preset_bundle().current_filament_presets()[s.slot - 1]
@@ -3353,7 +3559,7 @@ if orca is not None:
                     filament=s.filament, n=min(s.idx + 1, len(s.steps)), total=len(s.steps))})
                 return
             cat, vendor, current = self._catalog()
-            history = [[h.get("date", ""), h.get("name", ""), h.get("printer", ""), describe(h.get("values", {}), tr)]
+            history = [[h.get("date", ""), h.get("name", ""), h.get("printer", ""), describe(h.get("values", {}), tr), history_id(h)]
                        for h in self._history()]
             self._post({"screen": "start", "catalog": cat, "vendor": vendor, "filament": current,
                         "symptoms": [[k, tr[f"sym_{k}"]] for k in SYMPTOMS], "history": history,
@@ -3370,11 +3576,16 @@ if orca is not None:
                  "ai_report": None, "benchy": None, "benchy_done": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
+        # Acciones que escriben en el filamento del slot: antes se comprueba que sea el de la sesión.
+        WRITES = {"reading", "back", "check_saved", "finish", "restore", "use_calibrated", "launch"}
+
         def _handle(self, msg, tr):
             action = msg.get("action")
             s = self._load()
             need = self.NEEDS.get(action, "unknown")
             if need is None or (s is not None and need in ("any", "done" if s.done else "active")):
+                if s is not None and action in self.WRITES and not self._check_target(s, msg, tr):
+                    return
                 getattr(self, f"_do_{action}")(msg, s, tr)
             elif action not in self.SILENT:
                 # Sin sesión válida (p. ej. session.json borrado): la UI espera respuesta.
@@ -3412,24 +3623,41 @@ if orca is not None:
                         "symptoms": benchy_symptoms(failed), "steps": [tr[f"name_{x}"] for x in steps],
                         "advice": [[tr[f"benchy_{p}_name"], tr[f"benchy_{p}_fix"]] for p in advice]})
 
+        def _session_live(self, s, tr):
+            """El perfil de ahora, solo si es el de la sesión y con su impresora y variante: otro no dice nada (V11-3)."""
+            same = (orca.host.preset_bundle().current_filament_preset_names()[s.slot - 1] == (s.copy or s.filament)
+                    and self._origin(s.slot, tr) == s.origin)
+            return self._live_slot(s.slot, tr) if same else None
+
+        @staticmethod
+        def _bowden(bundle):
+            """El tipo de extrusor de ahora; None si Orca no da uno conocido (V11-4)."""
+            try:
+                kind = str(bundle.full_config_value("extruder_type")).lower()
+            except Exception:
+                return None
+            return True if "bowden" in kind else False if "direct" in kind else None
+
         def _do_ai_report(self, msg, s, tr):
             if "benchy" in msg:             # el perfil tal como está: no hay pruebas que explicar
                 benchy_symptoms(msg["benchy"])             # valida las partes
                 data, live = {"filament": orca.host.preset_bundle().current_filament_preset_names()[0],
                               "values": self._live_slot(1, tr), "benchy": list(msg["benchy"])}, None
             elif "history" in msg:
-                data = self._history()[int(msg["history"])]
+                data = self._history_entry({**msg, "index": msg["history"]}, tr)     # la fila que se mostró (V9-3)
                 # Solo si ese filamento es el activo: el perfil de otro no dice nada de esta calibración.
                 same = orca.host.preset_bundle().current_filament_preset_names()[0] == data.get("filament")
                 live = self._live_slot(1, tr) if same else None
             elif s is not None:
-                data, live = asdict(s), self._live_slot(s.slot, tr)
+                data, live = asdict(s), self._session_live(s, tr)
             else:
                 self._show_start(tr)
                 return
-            # ponytail: el equipo es la impresora activa, también para el historial; guardarlo si se usa con otra.
+            # El equipo es la impresora activa; para el historial, _ai_origin dice con cuál se calibró.
             printer = orca.host.preset_bundle().current_printer_preset()
             cfg = {k: printer.config_value(k) for k in AI_PRINTER_KEYS}
+            if "date" in data:          # historial: el extrusor de ahora, no el de la calibración (V10-4)
+                cfg["bowden"] = self._bowden(orca.host.preset_bundle())
             text = ai_report(self._info or {}, (printer.name, cfg), data, tr, live)
             self._post_to(msg.get("view", "tab"), {"screen": "ai_report", "text": text})
 
@@ -3480,7 +3708,7 @@ if orca is not None:
             preset, _ = self._variant(1, tr)
             s = Session(filament=name, slot=1, level=level, bowden=bowden, base=base, kind=kind, steps=steps,
                         snapshot={k: preset.config_value(k) for k in TEST_TOUCHED},
-                        unsaved=bool(preset.is_dirty))
+                        unsaved=bool(preset.is_dirty), origin=self._origin(1, tr))
             self._save(s)
             self._show_step(s, tr, tr["filament_kind"].format(kind=f"{name} → {kind}"))
 
@@ -3488,9 +3716,10 @@ if orca is not None:
             self._show_step(s, tr)
 
         def _do_back(self, msg, s, tr):
+            raw = self._test_undo(s, s.step, tr)    # la prueba que se deja, antes de pedir guardar (V11-1)
             values = s.back()
-            if values:
-                self._write(s, values, tr)
+            if values or raw:
+                self._write(s, values, tr, raw)
             self._save(s)
             self._show_step(s, tr)
 
@@ -3541,21 +3770,28 @@ if orca is not None:
             """Orca pudo descartar lo aplicado al crear una prueba. True si hay que esperar la elección del usuario.
             `skip`: claves que la prueba del paso escribe ella misma (TEST_WRITES): no son un descarte."""
             # Todas las claves, no solo las que escribió la sesión: un cambio hecho en Orca también cambia la prueba.
-            keys = DRIFT_KEYS.get(s.step, KEYS)
+            keys = watched_keys(s)
             rows = drift({k: v for k, v in s.current().items() if k in keys and k not in skip}, self._live_slot(s.slot, tr))
             xy = self._xy_drift(s)      # el proceso no se escribe: solo decide con qué base se calcula
+            rows, xy, rest = drift_first(s.step, rows, xy)
             if not rows and not xy:
                 return False
-            choice = msg.get("drift")
-            if choice not in ("session", "current"):
-                pending = {k: v for k, v in msg.items() if k != "view"}
-                self._post({"screen": "drift", "rows": self._drift_rows(s, rows + xy, tr), "pending": pending,
-                            "text": tr[DRIFT_TEXT.get(s.step, "drift_text")], "printed": s.step in DRIFT_TEXT})
+            choice, shown = msg.get("drift"), [[k, str(v), str(cur)] for k, v, cur in rows + xy]
+            # La elección vale para las filas y valores que se mostraron: si cambiaron, se vuelve a mostrar (V7-2).
+            if choice not in ("session", "current") or msg.get("drift_rows", shown) != shown:
+                self._ask_drift(s, msg, rows + xy, shown, tr)
                 return True
             self._resolve_drift(s, msg, choice, rows, xy, tr)
             s.drift.append({"step": s.step, "choice": choice, "keys": [k for k, _, _ in rows + xy]})   # para la exportación
             self._save(s)
-            return False
+            # Queda la pregunta de la pieza, sin la elección que era para los otros ajustes.
+            return rest and self._drifted({k: v for k, v in msg.items() if k not in ("drift", "drift_rows")}, s, tr, skip)
+
+        def _ask_drift(self, s, msg, rows, shown, tr):
+            pending = {k: v for k, v in msg.items() if k not in ("view", "drift", "drift_rows")}
+            text, printed = drift_text(s.step, [k for k, _, _ in rows], tr)
+            self._post({"screen": "drift", "rows": self._drift_rows(s, rows, tr), "pending": {**pending, "drift_rows": shown},
+                        "text": text, "printed": printed})
 
         def _resolve_drift(self, s, msg, choice, rows, xy, tr):
             if choice == "session":
@@ -3563,6 +3799,9 @@ if orca is not None:
                     self._write(s, {k: v for k, v, _ in rows}, tr)
                 return
             self._keep_current(s, msg, rows)   # no se escribe nada; los resultados siguen en s.calibrated
+            # Cambió el flujo: la pieza es del perfil de ahora y vale su columna 0. Otra clave no toca el flow0 (V4-2).
+            if any(k == "filament_flow_ratio" for k, _, _ in rows):
+                s.launched.pop(s.step, None)
             if xy:
                 s.xy_base = self._process_xy()
 
@@ -3584,7 +3823,7 @@ if orca is not None:
 
         def _do_check_saved(self, msg, s, tr):
             """El usuario dice que guardó el filamento: se comprueba antes de mostrar la siguiente prueba."""
-            lost = drift({k: v for k, v in s.current().items() if k in KEYS}, self._live_slot(s.slot, tr))
+            lost = drift({k: v for k, v in s.current().items() if k in watched_keys(s)}, self._live_slot(s.slot, tr))
             if lost:            # pulsó Discard o cambió de filamento: se vuelve a aplicar y a pedir
                 self._write(s, {k: v for k, v, _ in lost}, tr)
                 notice = "save_lost"
@@ -3608,14 +3847,32 @@ if orca is not None:
                 return
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
             step, extra = s.step, self._step_extra(s, msg)
+            # Una respuesta dada con otro flujo de base no confirma la cifra de ahora: se vuelve a preguntar (V5-3).
+            # Antes de derivar la lectura, que con "casi iguales" ya es el punto medio (V7-1).
+            if msg.get("doubt_base", fmt(_flow(s.current()))) != fmt(_flow(s.current())):
+                extra.pop("doubt", None)
             reading = reading_of(step, msg.get("value"), extra, s.params())
             if reading is None:
                 self._show_step(s, tr, tr["err_gap"], True)
                 return
+            # Después del aviso de cambios: la cifra del botón ya usa la base elegida (revisión 4, V4-3).
             if step == "flow_pass2" and "doubt" not in extra and pass2_doubt(s.readings, reading):
-                self._ask_doubt(s, reading, tr)
+                self._ask_doubt(s, msg, reading, extra, tr)
                 return
-            result = s.record(reading, msg.get("overrides"), extra)
+            overrides = dict(msg.get("overrides") or {})
+            if "doubt" in extra:            # el valor es el del botón elegido, no una edición anterior
+                overrides.pop("filament_flow_ratio", None)
+            self._recorded(s, step, s.record(reading, overrides, extra), extra, tr)
+
+        def _test_undo(self, s, step, tr):
+            """Lo crudo que deshace lo que puso en el filamento la prueba de `step`, si cambia algo."""
+            preset, i = self._variant(s.slot, tr)
+            live = {k: preset.config_value(k) for k in TEST_TOUCHED}
+            undo = test_cleanup(step, s.snapshot, s.values, i, live, test_marks(s, step))
+            return {k: v for k, v in undo.items() if v != live[k]}
+
+        def _recorded(self, s, step, result, extra, tr):
+            """Tras registrar: escribir lo calculado, deshacer lo que puso la prueba y mostrar el siguiente paso."""
             if step == "bed":
                 self._save_prefs(last_plate=extra["plate"])
             if not result:              # paso de guía: no hay nada que escribir ni que avisar
@@ -3624,24 +3881,26 @@ if orca is not None:
                 return
             # Aplicar ya: la siguiente prueba debe usar el valor nuevo (p. ej. temperatura antes de MVS).
             # De paso se deshace lo que la prueba puso en el filamento, para no guardarlo con lo calibrado.
-            _, i = self._variant(s.slot, tr)
-            self._write(s, result, tr, test_cleanup(step, s.snapshot, s.values, i))
+            self._write(s, result, tr, self._test_undo(s, step, tr))
             self._save(s)
             unsure = " " + tr["doubt_yolo"] if extra.get("doubt") == "unsure" else ""
             self._show_step(s, tr, tr["applied"].format(
                 step=tr[f"name_{step}"], values=describe(result, tr)) + unsure)
 
-        def _ask_doubt(self, s, reading, tr):
-            """La fina contradice a la gruesa: ¿se veían casi iguales? La página reenvía la lectura con la respuesta."""
-            cur, p = s.current(), s.params()
+        def _ask_doubt(self, s, msg, reading, extra, tr):
+            """La fina contradice a la gruesa: ¿se veían casi iguales? La página reenvía la lectura con la respuesta.
+            Con los bloques marcados en `p`: el punto medio cae entre bloques y no es un valor impreso."""
+            cur, p = s.current(), {**s.params(), **extra}
             flow = lambda r: compute(s.step, r, cur, p)["filament_flow_ratio"]
             self._post({"screen": "doubt", "text": tr["doubt_q"].format(base=fmt(_flow(cur)), value=flow(reading)),
-                        "same": flow(reading / 2), "clear": flow(reading)})
+                        "same": flow(reading / 2), "clear": flow(reading),
+                        # la página reenvía esto con la respuesta: no depende de la pantalla en la que esté
+                        "pending": {**{k: v for k, v in msg.items() if k not in ("view", "drift")}, "doubt_base": fmt(_flow(cur))}})
 
         def _do_finish(self, msg, s, tr):
-            if self._drifted(msg, s, tr):
-                return
             name, extras = finish_extras(msg, profile_name(s, tr), s.current())
+            if self._drifted(msg, s, tr, extras):      # lo editado en el resumen manda sobre Orca
+                return
             # Reaplicar todo: una prueba pudo crear un proyecto nuevo y descartarlo.
             applied = {**s.values, **extras}
             self._apply(s.slot, applied, tr)
@@ -3651,8 +3910,9 @@ if orca is not None:
 
         def _do_restore(self, msg, s, tr):
             values, missing = restore_values(s), [tr.get(f"k_{k}", k) for k in unrestorable(s)]
-            live = self._filament(s)                                       # lo que pudo dejar una prueba sin leer
-            raw = {k: v for k, v in s.snapshot.items() if v is not None and live.config_value(k) != v}
+            preset, i = self._variant(s.slot, tr)                          # lo que pudo dejar una prueba sin leer
+            live = {k: preset.config_value(k) for k in s.snapshot}
+            raw = restore_raw(s, live, i)
             if values or raw:
                 self._apply(s.slot, values, tr, raw)
             self._clear()
@@ -3665,7 +3925,19 @@ if orca is not None:
             if s is not None:               # hay una calibración abierta: no mezclar
                 self._show_start(tr)
                 return
-            entry = self._history()[int(msg["index"])]
+            entry = self._history_entry(msg, tr)
+            fl = orca.host.preset_bundle().filaments
+            preset = next((p for p in map(fl.preset, range(fl.size())) if p.name == entry["filament"]), None)
+            if preset is None:
+                raise ValueError(tr["err_history_missing"].format(filament=entry["filament"]))
+            # Sin seleccionarlo todavía: cancelar deja el filamento activo como estaba (V8-1).
+            now = self._origin(None, tr, preset)
+            if entry.get("origin") != now and msg.get("origin") != now:     # otra impresora o variante (V7-4)
+                text = tr["reapply_q" if entry.get("origin") else "reapply_q_old"].format(
+                    origin=entry.get("origin"), now=now, filament=entry["filament"], values=describe(entry["values"], tr))
+                self._ask({**msg, "id": history_id(entry)}, "origin", now, text, tr["reapply_yes"].format(now=now),
+                          tr["target_cancel"], tr["origin_title"])
+                return
             orca.host.preset.filament.begin_update(1, entry["filament"])
             self._apply(1, entry["values"], tr)
             self._done_saving(1, entry["name"], tr)
