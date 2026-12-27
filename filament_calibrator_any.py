@@ -635,20 +635,21 @@ def _shrink_values(reading, cur, p):
 FLOW0_STEPS = {"flow_yolo", "mvs"}
 
 
-def _flow0_ratio(cur, p):
-    """Flujo activo / flujo con el que Orca generó la prueba."""
-    return dec(_flow(cur)) / dec(p.get("flow0", _flow(cur)))
+def _per_flow0(x, cur, p):
+    """x * flujo activo / flujo con el que Orca generó la prueba. Se divide al final: 0.85 / 0.90 es periódico y
+    perdería una mitad exacta antes de redondear (C1-02)."""
+    return x * dec(_flow(cur)) / dec(p.get("flow0", _flow(cur)))
 
 
 def _flow_yolo(reading, cur, p):
     """Cada bloque imprime con print_flow_ratio = (flow0 + modificador) / flow0 sobre el flujo activo:
     flujo * (flow0 + d) / flow0 = flujo + d * flujo / flow0."""
-    return {"filament_flow_ratio": fmt(dround(dec(_flow(cur)) + dec(reading) * _flow0_ratio(cur, p), 3))}
+    return {"filament_flow_ratio": fmt(dround(dec(_flow(cur)) + _per_flow0(dec(reading), cur, p), 3))}
 
 
 def _mvs_values(reading, cur, p):
     return {"filament_max_volumetric_speed":
-            fmt(dround((dec(p["start"]) + dec(reading) * dec(p["step"])) * _flow0_ratio(cur, p) * dec(MVS_MARGIN), 1))}
+            fmt(dround(_per_flow0((dec(p["start"]) + dec(reading) * dec(p["step"])) * dec(MVS_MARGIN), cur, p), 1))}
 
 
 def _flow_pass(reading, cur, p):  # multiplicativa
@@ -790,7 +791,21 @@ def compute(step, reading, cur, p):
 # de 0 a -9 %, así cubre los dos); en la fina, el promedio.
 MULTI_PICK = {"flow_pass1": max, "flow_pass2": lambda xs: round(sum(xs) / len(xs), 2),
               "pa": lambda xs: dround(sum(map(dec, xs)) / len(xs), 4)}
+# Lo que la página manda en `extra` para cada paso (extra() y la pregunta de duda). Otra cosa no viene de la
+# pantalla del paso: se rechaza antes de calcular (C1-06, C1-07).
+PAGE_EXTRA = {"picks": set(MULTI_PICK), "doubt": {"flow_pass2"}, "outer": {"xy"}, "outer_x": {"xy"}, "outer_y": {"xy"},
+              "model": {"shrink"}, "real": {"shrink"}, "plate": {"bed"}}
+DOUBT_ANSWERS = ("clear", "same", "unsure")     # con las dos últimas, el punto medio entre las pasadas
 DOUBT_PCT = -5    # los bloques de la gruesa van de 5 en 5: desde aquí la fina cae sobre el vecino que perdió
+
+
+def page_extra(step, extra, tr):
+    """El `extra` de la página, validado: solo lo que manda ese paso, marcados en una lista y una respuesta conocida."""
+    if (any(step not in PAGE_EXTRA.get(k, ()) for k in extra) or not isinstance(extra.get("picks", []), list)
+            or extra.get("doubt", "clear") not in DOUBT_ANSWERS):
+        raise ValueError(tr["err_message"])
+    # Una marca repetida cuenta una vez, también en el historial (C1-08, V15-3).
+    return {**extra, **({"picks": sorted(set(extra["picks"]))} if "picks" in extra else {})}
 
 
 def _shrink_ratio(model, real):
@@ -803,7 +818,7 @@ def _shrink_ratio(model, real):
 
 def reading_of(step, value, extra, p):
     """La lectura del paso: `value`, o la que sale de los bloques marcados (extra["picks"]).
-    None si los marcados no son vecinos. Con "casi iguales" (doubt), el punto medio entre las pasadas."""
+    None si los marcados no son vecinos."""
     if step == "shrink" and "real" in extra:
         return _shrink_ratio(extra["model"], extra["real"])
     picks = extra.get("picks")
@@ -813,8 +828,7 @@ def reading_of(step, value, extra, p):
     idx = sorted({choices.index(x) for x in picks}) or [choices.index(None)]   # ValueError: no impreso o vacío
     if idx[-1] - idx[0] >= len(idx):
         return None
-    reading = MULTI_PICK[step](picks)
-    return reading / 2 if extra.get("doubt") in ("same", "unsure") else reading
+    return MULTI_PICK[step](picks)
 
 
 def approx_keys(readings):
@@ -840,17 +854,14 @@ TEST_TOUCHED = sorted({k for keys in TEST_WRITES.values() for k in keys})
 
 def undo_column(live, snap, index, value=None, test=None):
     """`live` con lo que puso la prueba vuelto a `snap`, y la columna activa a `value` si se da.
-    Orca pone el mismo valor en todas las columnas. `test`: ese valor (test_marks), y cuenta solo si la activa lo
-    tiene: si no, la prueba no corrió y una columna igual es del usuario (V9-1, V10-2). Una columna con el valor de
-    la prueba es de la prueba; con otro, del usuario (V6-1, V7-3, V8-3, V11-2)."""
+    Orca pone el mismo valor en todas las columnas. `test`: ese valor, si la prueba corrió (test_marks). Una columna
+    con el valor de la prueba es de la prueba; con otro, del usuario, también en la activa (V6-1, V8-3, C1-01)."""
     cols, old = str(snap if live is None else live).split(","), str(snap).split(",")
-    if len(cols) != len(old):       # Orca deja slow_down_layer_time en una sola columna: es de la prueba
-        cols = old
+    if len(cols) != len(old):
+        if value is None and set(cols) != {test}:   # otra cantidad de columnas que no es la prueba: del usuario (C1-04)
+            return ",".join(cols)
+        cols = old                  # Orca deja slow_down_layer_time en una sola columna: es de la prueba
     index = index if index < len(cols) else 0      # un escalar es una sola columna
-    if cols[index] != test:
-        test = None
-    # ponytail: si la activa también tiene el valor de la prueba (torre, o el usuario puso lo mismo en las dos),
-    # una inactiva igual se toma por la prueba; preguntar si hiciera falta distinguirlo.
     out = [o if c == test else c for c, o in zip(cols, old)]
     if value is not None:
         out[index] = value
@@ -866,26 +877,43 @@ def test_cleanup(step, snapshot, values, index, live, marks=None):
 
 
 ORCA_TEST_VALUES = {   # lo que escribe cada prueba de Orca (Plater.cpp 2.5.4: calib_temp, calib_max_vol_speed, _calib_pa_*)
-    "temp": lambda s: dict.fromkeys(TEST_WRITES["temp"], fmt(step_params("temp", s.bowden, s.start, s.kind)["start"])),
-    "mvs": lambda s: {"filament_max_volumetric_speed": fmt(max(first_float(variant_get(
-        s.snapshot.get("filament_max_volumetric_speed"), 0)), 200.0)), "slow_down_layer_time": "0"},
-    "pa": lambda s: {"filament_retract_when_changing_layer": "0", "filament_wipe": "0",   # patrón
-                     "slow_down_layer_time": "1"},                                          # torre
+    "temp": lambda s: [dict.fromkeys(TEST_WRITES["temp"], fmt(step_params("temp", s.bowden, s.start, s.kind)["start"]))],
+    "mvs": lambda s: [{"filament_max_volumetric_speed": fmt(max(first_float(variant_get(
+        s.snapshot.get("filament_max_volumetric_speed"), 0)), 200.0)), "slow_down_layer_time": "0"}],
+    # PA: el patrón que pide el plugin, o la torre.
+    # ponytail: la torre solo escribe slow_down_layer_time = 1: una edición a 1 en el paso de PA se toma por ella.
+    "pa": lambda s: [{"filament_retract_when_changing_layer": "0", "filament_wipe": "0"}, {"slow_down_layer_time": "1"}],
 }
 
 
-def test_marks(s, step):
-    """Lo que pone la prueba pendiente de `step`, en todas las columnas (aunque coincida con la activa: V8-3).
-    Ya registrada, su limpieza está hecha y el valor no es marca: puede ser el resultado (V10-3)."""
-    return ORCA_TEST_VALUES[step](s) if step in ORCA_TEST_VALUES else {}
+def test_marks(s, step, live):
+    """Lo que pone la prueba pendiente de `step`, en todas las columnas (aunque coincida con la activa: V8-3), si
+    corrió: movió todas sus claves y alguna conserva su valor. Una coincidencia suelta (230 solo en la boquilla,
+    tiempo 0 sin tocar el límite) es una edición (V9-1, V10-2, C1-03); si editaste una clave después de la prueba,
+    las otras o la otra columna la delatan (C1-01, R14-1). Ya registrada, el valor no es marca (V10-3).
+    Si la lanzó el plugin no hace falta deducirlo: `generated` lo vio recién escrito (V15-1)."""
+    def moved(k, to=None):      # alguna columna cambió (a `to`)
+        return any(c != o and to in (None, c) for c, o in zip(str(live.get(k)).split(","), str(s.snapshot.get(k)).split(",")))
+    def ran(marks):             # una clave que ya tenía el valor de la prueba no se mueve: no dice nada
+        return (any(moved(k, v) for k, v in marks.items())
+                and all(moved(k) or set(str(s.snapshot.get(k)).split(",")) == {v} for k, v in marks.items()))
+    # ponytail: editar a mano todas las claves de una prueba, una con su valor, se toma por ella; y si después de MVS
+    # devolviste el límite a mano al original, el tiempo 0 se toma por tuyo. Preguntar si importara.
+    return {k: v for marks in (ORCA_TEST_VALUES[step](s) if step in ORCA_TEST_VALUES else [])
+            if ran(marks) for k, v in marks.items()} | s.generated
 
 
 def restore_raw(s, live, index):
     """Lo que Restaurar escribe en crudo: lo que puso la prueba pendiente (las registradas y las dejadas con Atrás
     ya se deshicieron: V10-1, V11-1) y la columna activa de lo calibrado. Nada más (V9-2, V11-2)."""
-    marks = test_marks(s, s.step)
+    marks = test_marks(s, s.step, live)
     return {k: u for k, v in s.snapshot.items() if v is not None and (u := undo_column(
         live[k], v, index, variant_get(v, index) if k in s.values else None, marks.get(k))) != live[k]}
+
+
+def reading_key(msg):
+    """Lo que el usuario mandó en una lectura: dos entregas del mismo mensaje dan lo mismo."""
+    return json.dumps([msg.get(k) for k in ("value", "extra", "overrides")])
 
 
 UNDO_FIELDS = ("values", "calibrated", "guide", "steps", "idx", "pa_rechecked", "pa_flow", "launched")  # lo que Atrás restaura
@@ -911,7 +939,9 @@ class Session:
     drift: list = field(default_factory=list)       # elecciones ante valores descartados: {step, choice, keys}
     snapshot: dict = field(default_factory=dict)    # TEST_TOUCHED crudos al empezar: para deshacer lo que pone cada prueba
     unsaved: bool = False                           # el filamento tiene cambios sin guardar: guardar antes de otra prueba
+    repeat: str = ""                                # reading_key de la última lectura registrada (C1-09)
     launched: dict = field(default_factory=dict)    # paso -> columna 0 del flujo cuando el plugin generó su prueba
+    generated: dict = field(default_factory=dict)   # clave -> lo que puso la prueba del paso, vista al lanzarla el plugin (V15-1)
     xy_base: dict = field(default_factory=dict)     # compensación XY del proceso al mostrar el paso xy
     start: dict = field(default_factory=dict)       # la base al empezar: elegir "current" cambia `base`, no esto
     copy: str = ""                                  # otro nombre que el usuario confirmó (la copia de un preset de sistema)
@@ -1122,6 +1152,7 @@ I18N = {
         "range": "Entre {min} y {max}",
         "err_empty": "Escribe un número.",
         "err_pick": "Elige un valor.",
+        "err_message": "La página mandó datos que no son de este paso. No cambié nada: vuelve a intentarlo.",
         "err_range": "Debe estar entre {min} y {max}.",
         "confirm_reset": "¿Cancelar la calibración? Los valores que ya aplicó siguen en el filamento, sin guardar. Puedes restaurar los originales.",
         "btn_cancel": "Cancelar",
@@ -1484,6 +1515,7 @@ I18N = {
         "range": "Between {min} and {max}",
         "err_empty": "Enter a number.",
         "err_pick": "Pick a value.",
+        "err_message": "The page sent data that is not for this step. I changed nothing: try again.",
         "err_range": "Must be between {min} and {max}.",
         "confirm_reset": "Cancel the calibration? The values it already applied stay in the filament, unsaved. You can restore the original ones.",
         "btn_cancel": "Cancel",
@@ -1846,6 +1878,7 @@ I18N = {
         "range": "Entre {min} e {max}",
         "err_empty": "Digite um número.",
         "err_pick": "Escolha um valor.",
+        "err_message": "A página enviou dados que não são deste passo. Não mudei nada: tente de novo.",
         "err_range": "Deve estar entre {min} e {max}.",
         "confirm_reset": "Cancelar a calibração? Os valores que ela já aplicou continuam no filamento, sem salvar. Você pode restaurar os originais.",
         "btn_cancel": "Cancelar",
@@ -3324,9 +3357,12 @@ if orca is not None:
             raw = config_or_none(preset, "adaptive_pressure_advance")
             return {"caution": "pa_adaptive"} if "1" in str(raw or "").split(",") else {}
 
-        def _step_extra(self, s, msg):
+        def _step_extra(self, s, msg, tr):
             """Datos del paso que manda la página, más los de Orca que el cálculo necesita."""
-            extra = dict(msg.get("extra") or {})
+            extra = page_extra(s.step, msg.get("extra") or {}, tr)
+            # Una respuesta dada con otro flujo de base no confirma la cifra de ahora: se vuelve a preguntar (V5-3).
+            if msg.get("doubt_base", fmt(_flow(s.current()))) != fmt(_flow(s.current())):
+                extra.pop("doubt", None)
             if s.step in FLOW0_STEPS:
                 flow0 = s.launched.get(s.step) or self._flow0(s)     # la de la prueba que generó el plugin
                 if flow0:
@@ -3656,8 +3692,8 @@ if orca is not None:
             # El equipo es la impresora activa; para el historial, _ai_origin dice con cuál se calibró.
             printer = orca.host.preset_bundle().current_printer_preset()
             cfg = {k: printer.config_value(k) for k in AI_PRINTER_KEYS}
-            if "date" in data:          # historial: el extrusor de ahora, no el de la calibración (V10-4)
-                cfg["bowden"] = self._bowden(orca.host.preset_bundle())
+            # El extrusor que Orca dice ahora, no el de la calibración (V10-4) ni el supuesto directo del cálculo (C1-05).
+            cfg["bowden"] = self._bowden(orca.host.preset_bundle())
             text = ai_report(self._info or {}, (printer.name, cfg), data, tr, live)
             self._post_to(msg.get("view", "tab"), {"screen": "ai_report", "text": text})
 
@@ -3717,7 +3753,7 @@ if orca is not None:
 
         def _do_back(self, msg, s, tr):
             raw = self._test_undo(s, s.step, tr)    # la prueba que se deja, antes de pedir guardar (V11-1)
-            values = s.back()
+            values, s.repeat = s.back(), ""
             if values or raw:
                 self._write(s, values, tr, raw)
             self._save(s)
@@ -3727,7 +3763,7 @@ if orca is not None:
             # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos. `seq`: la página descarta respuestas viejas.
             seq = {"seq": msg["seq"]} if "seq" in msg else {}
             try:
-                extra = self._step_extra(s, msg)
+                extra = self._step_extra(s, msg, tr)
                 value = reading_of(s.step, msg.get("value"), extra, s.params())
                 entry = s.entry(value, None, extra)
             except (TypeError, ValueError):     # None (bloques separados) también cae aquí
@@ -3746,7 +3782,8 @@ if orca is not None:
             ok = self._auto_launch(s)
             if ok and s.step in FLOW0_STEPS:
                 s.launched[s.step] = self._flow0(s)
-                self._save(s)
+            s.generated = test_marks(s, s.step, self._touched(s, tr)[0])    # aunque falle: pudo escribir antes de laminar
+            self._save(s)
             self._show_step(s, tr, tr["auto_ready"] if ok else tr["auto_failed"], not ok)
 
         def _live_slot(self, slot, tr):
@@ -3823,7 +3860,8 @@ if orca is not None:
 
         def _do_check_saved(self, msg, s, tr):
             """El usuario dice que guardó el filamento: se comprueba antes de mostrar la siguiente prueba."""
-            lost = drift({k: v for k, v in s.current().items() if k in watched_keys(s)}, self._live_slot(s.slot, tr))
+            # Solo lo que escribió la sesión: otro ajuste distinto lo cambiaste tú, no se descartó (C1-01)
+            lost = drift({k: v for k, v in s.values.items() if k in watched_keys(s)}, self._live_slot(s.slot, tr))
             if lost:            # pulsó Discard o cambió de filamento: se vuelve a aplicar y a pedir
                 self._write(s, {k: v for k, v, _ in lost}, tr)
                 notice = "save_lost"
@@ -3843,32 +3881,44 @@ if orca is not None:
             self._show_step(s, tr)
 
         def _do_reading(self, msg, s, tr):
+            if s.unsaved and s.repeat == reading_key(msg):  # la misma lectura otra vez sin guardar: entrega repetida (C1-09)
+                self._show_step(s, tr)
+                return
             if self._drifted(msg, s, tr, TEST_WRITES.get(s.step, ())):
                 return
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
-            step, extra = s.step, self._step_extra(s, msg)
-            # Una respuesta dada con otro flujo de base no confirma la cifra de ahora: se vuelve a preguntar (V5-3).
-            # Antes de derivar la lectura, que con "casi iguales" ya es el punto medio (V7-1).
-            if msg.get("doubt_base", fmt(_flow(s.current()))) != fmt(_flow(s.current())):
-                extra.pop("doubt", None)
-            reading = reading_of(step, msg.get("value"), extra, s.params())
+            step, extra = s.step, self._step_extra(s, msg, tr)
+            reading, doubt = reading_of(step, msg.get("value"), extra, s.params()), extra.pop("doubt", None)
             if reading is None:
                 self._show_step(s, tr, tr["err_gap"], True)
                 return
             # Después del aviso de cambios: la cifra del botón ya usa la base elegida (revisión 4, V4-3).
-            if step == "flow_pass2" and "doubt" not in extra and pass2_doubt(s.readings, reading):
-                self._ask_doubt(s, msg, reading, extra, tr)
-                return
+            # Una respuesta a una pregunta que no procede se ignora (V15-4).
+            if step == "flow_pass2" and pass2_doubt(s.readings, reading):
+                if doubt is None:
+                    self._ask_doubt(s, msg, reading, extra, tr)
+                    return
+                extra["doubt"], reading = doubt, reading if doubt == "clear" else reading / 2
+            self._record(s, msg, reading, extra, tr)
+
+        def _record(self, s, msg, reading, extra, tr):
             overrides = dict(msg.get("overrides") or {})
             if "doubt" in extra:            # el valor es el del botón elegido, no una edición anterior
                 overrides.pop("filament_flow_ratio", None)
+            s.repeat, step = reading_key(msg), s.step
             self._recorded(s, step, s.record(reading, overrides, extra), extra, tr)
 
-        def _test_undo(self, s, step, tr):
-            """Lo crudo que deshace lo que puso en el filamento la prueba de `step`, si cambia algo."""
+        def _touched(self, s, tr):
+            """(lo que tienen ahora en crudo las claves que escriben las pruebas, columna activa)."""
             preset, i = self._variant(s.slot, tr)
-            live = {k: preset.config_value(k) for k in TEST_TOUCHED}
-            undo = test_cleanup(step, s.snapshot, s.values, i, live, test_marks(s, step))
+            return {k: preset.config_value(k) for k in TEST_TOUCHED}, i
+
+        def _test_undo(self, s, step, tr):
+            """Lo crudo que deshace lo que puso en el filamento la prueba de `step`, si cambia algo. El paso se deja:
+            lo que se sabía de su prueba caduca."""
+            live, i = self._touched(s, tr)
+            undo = test_cleanup(step, s.snapshot, s.values, i, live, test_marks(s, step, live))
+            s.generated = {}
             return {k: v for k, v in undo.items() if v != live[k]}
 
         def _recorded(self, s, step, result, extra, tr):
