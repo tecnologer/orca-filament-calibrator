@@ -2246,6 +2246,197 @@ def check_audit_r15():
             assert (I18N["es"]["doubt_yolo"] in z["notice"]) == (want == "0.97" and answer == "unsure"), (case, z["notice"])
 
 
+def check_audit_r16():
+    """Revisión 16: solo es de la prueba lo que cambió al lanzarla (V16-1); un booleano no es un número (V16-2)."""
+    name, flow = "Conjure PLA Silk @K1", "filament_flow_ratio"
+    m, w, r, sl = "filament_max_volumetric_speed", "filament_wipe", "filament_retract_when_changing_layer", "slow_down_layer_time"
+    orig = {m: ["12", "16"], w: ["1", "1"], r: ["1", "1"], sl: ["8"]}
+    orca_test = {"mvs": {m: "200", sl: "0"}, "pa": {w: "0", r: "0"}}
+    host = sys.modules["orca"].host
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    def start(cols, step):
+        FAKE.reset()
+        cfg = FAKE.preset(name).cfg
+        if cols == 1:
+            cfg["filament_extruder_variant"] = "Single"
+            FAKE.printer.cfg["printer_extruder_variant"] = "Standard"
+        cfg.update({flow: ",".join(["1"] * cols), **{k: ",".join(v[:cols]) for k, v in orig.items()}})
+        send("start", level="custom", tests=[step], filament=name)
+        FAKE.commits = []
+        return cfg
+    def write(cfg, step, keys=None):
+        cfg.update({k: ",".join([v] * len(cfg[k].split(","))) for k, v in orca_test[step].items() if k in (keys or orca_test[step])})
+    def launch(cfg, step, fails=None):
+        def call(method, args):
+            if method == fails:
+                raise RuntimeError("busy")
+            if method == "calibration_generate_test":
+                write(cfg, step)
+            return {"status": "ok"}
+        host.tools = types.SimpleNamespace(call=call)
+        try:
+            z = send("launch")
+            if z["screen"] == "drift":
+                send(**dict(z["pending"], drift="current"))
+        finally:
+            del host.tools
+    for cols, step, resume in itertools.product((1, 2), orca_test, (0, 1)):
+        for back in orca_test[step]:
+            other = next(k for k in orca_test[step] if k != back)
+            def restored(cfg):
+                cfg[back] = ",".join(orig[back][:cols])
+                if resume:
+                    send("resume")
+                FAKE.commits = []
+                send("restore")
+                return cfg[back], cfg[other]
+            kept, clean = (",".join(orig[back][:cols]), ",".join([orca_test[step][other]] * len(orig[other][:cols]))), \
+                          tuple(",".join(orig[k][:cols]) for k in (back, other))
+            case = (cols, step, resume, back)
+            # Lo que ya estaba así antes de un lanzamiento que no escribió es tuyo.
+            cfg = start(cols, step)
+            write(cfg, step)
+            launch(cfg, step, "calibration_generate_test")
+            assert restored(cfg) == kept and not FAKE.commits, (case, FAKE.commits)
+            # Un reintento fallido no borra lo que se vio en el lanzamiento anterior.
+            for retry in ("calibration_generate_test", "plate_slice"):
+                cfg = start(cols, step)
+                launch(cfg, step)
+                launch(cfg, step, retry)
+                assert restored(cfg) == clean, (case, retry)
+            # Y tras uno que no escribió, el reintento que sí escribe cuenta.
+            cfg = start(cols, step)
+            launch(cfg, step, "calibration_generate_test")
+            launch(cfg, step, "plate_slice")
+            assert restored(cfg) == clean, case
+            # Una clave que ya tenías con el valor de la prueba: el lanzamiento solo cambió la otra.
+            cfg = start(cols, step)
+            write(cfg, step, [other])
+            launch(cfg, step)
+            assert restored(cfg) == kept and not FAKE.commits, (case, FAKE.commits)
+    # V16-2: ni en los marcados ni en los demás datos numéricos; el aviso es legible.
+    msg_error = I18N["es"]["err_message"]
+    for step, value, extra in (("flow", 0, {"picks": [False, 5]}), ("flow", 0, {"picks": [0, False]}), ("pa", 0, {"picks": [False, .005]}),
+                               ("flow", 0, {"picks": [None, 5]}), ("flow", 0, {"picks": ["0"]}), ("pa", 0, {"picks": [[0]]}),
+                               ("flow", False, {}), ("shrink", 0, {"model": 1, "real": True})):
+        cfg = start(1, "flow" if step == "shrink" else step)
+        if step == "shrink":
+            send("start", level="problem", symptoms=["size"], filament=name)
+            FAKE.commits = []
+        before = dict(cfg)
+        z = send("preview", value=value, extra=extra)
+        assert z["screen"] == "preview" and z["fields"] == [], (step, value, extra, z)
+        z = send("reading", value=value, extra=extra)
+        assert z["screen"] == "step" and msg_error in z["notice"] and not z.get("save"), (step, value, extra, z)
+        assert cfg == before and not FAKE.commits, (step, value, extra, FAKE.commits)
+    cfg = start(1, "flow")
+    z = send("reading", value=0, extra={"picks": [0]}, overrides={flow: True})
+    assert msg_error in z["notice"] and not FAKE.commits, (z, FAKE.commits)
+    # El cero numérico sigue valiendo.
+    for step, picks, want in (("flow", [0, 5], "1.05"), ("flow", [0.0], "1")):
+        cfg = start(1, step)
+        assert send("preview", value=0, extra={"picks": picks})["fields"], (step, picks)
+        send("reading", value=0, extra={"picks": picks})
+        assert cfg[flow] == want, (step, picks, cfg[flow])
+
+
+def check_audit_r17():
+    """Revisión 17: la evidencia del lanzamiento es por columna: la que ya tenías con el valor de la prueba se queda (V17-1)."""
+    name = "Conjure PLA Silk @K1"
+    m, w, r, sl = "filament_max_volumetric_speed", "filament_wipe", "filament_retract_when_changing_layer", "slow_down_layer_time"
+    n, i0 = "nozzle_temperature", "nozzle_temperature_initial_layer"
+    orig = {m: "12,16", w: "1,1", r: "1,1", sl: "8", n: "220,225", i0: "220,225", "filament_flow_ratio": "1,1"}
+    orca_test = {"temp": {n: "230,230", i0: "230,230"}, "mvs": {m: "200,200", sl: "0"}, "pa": {w: "0,0", r: "0,0"}}
+    host = sys.modules["orca"].host
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    def start(step, edit=None):
+        FAKE.reset()
+        cfg = FAKE.preset(name).cfg
+        cfg.update(orig)
+        send("start", level="custom", tests=[step], filament=name)
+        cfg.update(edit or {})
+        return cfg
+    def launch(cfg, step, fails=None, drift="session"):
+        def call(method, args):
+            if method == fails:
+                raise RuntimeError("busy")
+            if method == "calibration_generate_test":
+                cfg.update(orca_test[step])
+            return {"status": "ok"}
+        host.tools = types.SimpleNamespace(call=call)
+        try:
+            z = send("launch")
+            if z["screen"] == "drift":
+                send(**dict(z["pending"], drift=drift))
+        finally:
+            del host.tools
+    gen, cut = "calibration_generate_test", "plate_slice"
+    # Editas solo una clave antes de lanzar: se queda, devuelvas o no la otra a mano y con cualquier reintento.
+    for step, edit in (("pa", {w: "0,1"}), ("pa", {w: "1,0"}), ("pa", {w: "0,0"}), ("pa", {r: "0,1"}), ("pa", {r: "1,0"}),
+                       ("mvs", {m: "12,200"}), ("mvs", {sl: "0"}), ("temp", {n: "220,230"}), ("temp", {i0: "220,230"})):
+        other = next(k for k in orca_test[step] if k not in edit)
+        for undone, resume, fails, action in itertools.product((0, 1), (0, 1), ([None], [cut], [gen, None], [None, gen], [None, None]),
+                                                               ("restore", "reading")):
+            if action == "reading" and step != "pa":
+                continue
+            cfg = start(step, edit)
+            for f in fails:
+                launch(cfg, step, f)
+            # Un reintento sin generar puede dejar el límite o la temperatura de la sesión, repuestos al preguntar.
+            assert fails[-1] == gen or {k: cfg[k] for k in orca_test[step]} == orca_test[step], (step, edit, cfg)
+            if undone:
+                cfg[other] = orig[other]
+            if resume:
+                send("resume")
+            send(action, **({"value": .04, "extra": {"picks": [.04]}} if action == "reading" else {}))
+            got = {k: cfg[k] for k in orca_test[step]}
+            assert got == {other: orig[other], **edit}, (step, edit, undone, resume, fails, action, got)
+    # Tiempo de capa por variante que dejaste en un solo 0 antes de lanzar; si lo pone la prueba, vuelve el original.
+    for edit, want in (("0", "0"), ("8,9", "8,9"), ("0,9", "8,9")):
+        cfg = start("mvs")
+        cfg[sl] = "8,9"
+        send("start", level="custom", tests=["mvs"], filament=name)
+        cfg[sl] = edit
+        launch(cfg, "mvs")
+        launch(cfg, "mvs", cut)
+        send("restore")
+        assert (cfg[m], cfg[sl]) == (orig[m], want), (edit, cfg[m], cfg[sl])
+    # Patrón lanzado desde el menú de Orca y un intento del plugin que no escribe: se sigue deduciendo.
+    cfg = start("pa")
+    cfg.update(orca_test["pa"])
+    launch(cfg, "pa", gen)
+    send("restore")
+    assert (cfg[w], cfg[r]) == ("1,1", "1,1"), (cfg[w], cfg[r])
+    # Lo que ya tenías caduca al registrar: en el paso siguiente, la torre de PA (tiempo 1) se deshace.
+    cfg = start("mvs")
+    send("start", level="custom", tests=["mvs", "pa"], filament=name)
+    cfg[sl] = "0"
+    launch(cfg, "mvs")
+    send("reading", value=10)
+    assert cfg[sl] == "0", cfg[sl]
+    _orca_saves()
+    send("check_saved")
+    cfg[sl] = "1"
+    send("restore")
+    assert cfg[sl] == "8", cfg[sl]
+    # La columna que cambiaste entre dos lanzamientos ya es de la prueba.
+    cfg = start("pa", {w: "0,1"})
+    launch(cfg, "pa")
+    cfg[w] = "1,1"
+    launch(cfg, "pa")
+    cfg[r] = "1,1"
+    send("restore")
+    assert (cfg[w], cfg[r]) == ("1,1", "1,1"), cfg[w]
+    # Prueba lanzada desde el menú de Orca y después con el plugin, que repone el límite de la sesión: el tiempo de capa
+    # sigue siendo de la prueba, genere o no.
+    for fails in (None, gen, cut):
+        cfg = start("mvs")
+        cfg.update(orca_test["mvs"])
+        launch(cfg, "mvs", fails)
+        send("restore")
+        assert (cfg[m], cfg[sl]) == (orig[m], orig[sl]), (fails, cfg[m], cfg[sl])
+
+
 def check_benchy():
     """Modo Benchy: de las partes que salieron mal a las pruebas; no escribe nada."""
     src = fc.benchy_source
@@ -3178,6 +3369,8 @@ if __name__ == "__main__":
     check_audit_r13()
     check_audit_r14()
     check_audit_r15()
+    check_audit_r16()
+    check_audit_r17()
     check_shrink_measures()
     check_benchy()
     check_test_cleanup()

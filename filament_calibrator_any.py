@@ -799,13 +799,17 @@ DOUBT_ANSWERS = ("clear", "same", "unsure")     # con las dos últimas, el punto
 DOUBT_PCT = -5    # los bloques de la gruesa van de 5 en 5: desde aquí la fina cae sobre el vecino que perdió
 
 
-def page_extra(step, extra, tr):
-    """El `extra` de la página, validado: solo lo que manda ese paso, marcados en una lista y una respuesta conocida."""
-    if (any(step not in PAGE_EXTRA.get(k, ()) for k in extra) or not isinstance(extra.get("picks", []), list)
+def page_extra(step, msg, tr):
+    """El `extra` del mensaje de la página, validado: solo lo que manda ese paso, marcados numéricos en una lista y una
+    respuesta conocida. Un booleano no es un número, aunque para Python False == 0 (V16-2)."""
+    extra = msg.get("extra") or {}
+    picks, numbers = extra.get("picks", []), [msg.get("value"), *extra.values(), *(msg.get("overrides") or {}).values()]
+    if (any(step not in PAGE_EXTRA.get(k, ()) for k in extra) or any(isinstance(x, bool) for x in numbers)
+            or not isinstance(picks, list) or any(type(x) not in (int, float) for x in picks)
             or extra.get("doubt", "clear") not in DOUBT_ANSWERS):
         raise ValueError(tr["err_message"])
     # Una marca repetida cuenta una vez, también en el historial (C1-08, V15-3).
-    return {**extra, **({"picks": sorted(set(extra["picks"]))} if "picks" in extra else {})}
+    return {**extra, **({"picks": sorted(set(picks))} if "picks" in extra else {})}
 
 
 def _shrink_ratio(model, real):
@@ -852,27 +856,28 @@ TEST_WRITES = {
 TEST_TOUCHED = sorted({k for keys in TEST_WRITES.values() for k in keys})
 
 
-def undo_column(live, snap, index, value=None, test=None):
+def undo_column(live, snap, index, value=None, test=None, kept=()):
     """`live` con lo que puso la prueba vuelto a `snap`, y la columna activa a `value` si se da.
     Orca pone el mismo valor en todas las columnas. `test`: ese valor, si la prueba corrió (test_marks). Una columna
-    con el valor de la prueba es de la prueba; con otro, del usuario, también en la activa (V6-1, V8-3, C1-01)."""
+    con el valor de la prueba es de la prueba; con otro, del usuario, también en la activa (V6-1, V8-3, C1-01).
+    `kept`: columnas que ya tenían ese valor antes de lanzarla: del usuario (V17-1)."""
     cols, old = str(snap if live is None else live).split(","), str(snap).split(",")
     if len(cols) != len(old):
-        if value is None and set(cols) != {test}:   # otra cantidad de columnas que no es la prueba: del usuario (C1-04)
+        if value is None and (kept or set(cols) != {test}):   # otra cantidad de columnas que no es la prueba: del usuario (C1-04)
             return ",".join(cols)
         cols = old                  # Orca deja slow_down_layer_time en una sola columna: es de la prueba
-    index = index if index < len(cols) else 0      # un escalar es una sola columna
-    out = [o if c == test else c for c, o in zip(cols, old)]
+    index *= index < len(cols)      # fuera de rango, la 0: un escalar es una sola columna
+    out = [o if c == test and j not in kept else c for j, (c, o) in enumerate(zip(cols, old))]
     if value is not None:
         out[index] = value
     return ",".join(out)
 
 
-def test_cleanup(step, snapshot, values, index, live, marks=None):
+def test_cleanup(step, snapshot, values, index, live, marks=None, kept=None):
     """Valores crudos que deshacen lo que la prueba de `step` puso en el filamento: el de antes de la
-    calibración y, si la sesión calibró la clave, su valor. `marks`: lo que se sabe que puso la prueba."""
+    calibración y, si la sesión calibró la clave, su valor. `marks` y `kept`: test_marks y Session.kept."""
     return {k: undo_column(live.get(k), snapshot[k], index, values[k] if k in values and k in KEYS else None,
-                           (marks or {}).get(k))
+                           (marks or {}).get(k), (kept or {}).get(k, ()))
             for k in TEST_WRITES.get(step, ()) if snapshot.get(k) is not None}
 
 
@@ -891,7 +896,7 @@ def test_marks(s, step, live):
     corrió: movió todas sus claves y alguna conserva su valor. Una coincidencia suelta (230 solo en la boquilla,
     tiempo 0 sin tocar el límite) es una edición (V9-1, V10-2, C1-03); si editaste una clave después de la prueba,
     las otras o la otra columna la delatan (C1-01, R14-1). Ya registrada, el valor no es marca (V10-3).
-    Si la lanzó el plugin no hace falta deducirlo: `generated` lo vio recién escrito (V15-1)."""
+    Si la lanzó el plugin no hace falta deducirlo: `generated` lo vio cambiar (V15-1, V16-1)."""
     def moved(k, to=None):      # alguna columna cambió (a `to`)
         return any(c != o and to in (None, c) for c, o in zip(str(live.get(k)).split(","), str(s.snapshot.get(k)).split(",")))
     def ran(marks):             # una clave que ya tenía el valor de la prueba no se mueve: no dice nada
@@ -903,12 +908,25 @@ def test_marks(s, step, live):
             if ran(marks) for k, v in marks.items()} | s.generated
 
 
+def saw_launch(s, before, after):
+    """Apunta lo que cambió en el filamento al lanzar el plugin la prueba del paso, aunque falle: pudo escribir antes de
+    laminar. Lo que ya estaba así es del usuario, por clave (V16-1) y por columna (V17-1); lo visto en otro lanzamiento
+    del paso sigue valiendo."""
+    marks = test_marks(s, s.step, after)
+    changed = {k: v for k, v in marks.items() if after[k] != before[k]}
+    for k in marks if changed else ():      # sin escrituras no se sabe nada nuevo
+        old, new = str(before[k]).split(","), str(after[k]).split(",")
+        kept = s.kept.get(k, () if k in s.generated else range(len(new)))
+        s.kept[k] = [j for j in kept if len(old) == len(new) and old[j] == new[j]]
+    s.generated.update(changed)
+
+
 def restore_raw(s, live, index):
     """Lo que Restaurar escribe en crudo: lo que puso la prueba pendiente (las registradas y las dejadas con Atrás
     ya se deshicieron: V10-1, V11-1) y la columna activa de lo calibrado. Nada más (V9-2, V11-2)."""
     marks = test_marks(s, s.step, live)
     return {k: u for k, v in s.snapshot.items() if v is not None and (u := undo_column(
-        live[k], v, index, variant_get(v, index) if k in s.values else None, marks.get(k))) != live[k]}
+        live[k], v, index, variant_get(v, index) if k in s.values else None, marks.get(k), s.kept.get(k, ()))) != live[k]}
 
 
 def reading_key(msg):
@@ -941,7 +959,8 @@ class Session:
     unsaved: bool = False                           # el filamento tiene cambios sin guardar: guardar antes de otra prueba
     repeat: str = ""                                # reading_key de la última lectura registrada (C1-09)
     launched: dict = field(default_factory=dict)    # paso -> columna 0 del flujo cuando el plugin generó su prueba
-    generated: dict = field(default_factory=dict)   # clave -> lo que puso la prueba del paso, vista al lanzarla el plugin (V15-1)
+    generated: dict = field(default_factory=dict)   # clave -> lo que puso la prueba del paso, vista cambiar al lanzarla el plugin (V15-1)
+    kept: dict = field(default_factory=dict)        # clave -> columnas que ya tenían ese valor antes de lanzarla (V17-1)
     xy_base: dict = field(default_factory=dict)     # compensación XY del proceso al mostrar el paso xy
     start: dict = field(default_factory=dict)       # la base al empezar: elegir "current" cambia `base`, no esto
     copy: str = ""                                  # otro nombre que el usuario confirmó (la copia de un preset de sistema)
@@ -3359,7 +3378,7 @@ if orca is not None:
 
         def _step_extra(self, s, msg, tr):
             """Datos del paso que manda la página, más los de Orca que el cálculo necesita."""
-            extra = page_extra(s.step, msg.get("extra") or {}, tr)
+            extra = page_extra(s.step, msg, tr)
             # Una respuesta dada con otro flujo de base no confirma la cifra de ahora: se vuelve a preguntar (V5-3).
             if msg.get("doubt_base", fmt(_flow(s.current()))) != fmt(_flow(s.current())):
                 extra.pop("doubt", None)
@@ -3777,12 +3796,17 @@ if orca is not None:
                         **seq})
 
         def _do_launch(self, msg, s, tr):
+            found = self._touched(s, tr)[0]
+            marks = test_marks(s, s.step, found)
             if self._drifted(msg, s, tr):
                 return
+            before = self._touched(s, tr)[0]
+            if before != found:     # reponer lo de la sesión borra parte de una prueba lanzada antes desde Orca: recordarla
+                s.generated = marks
             ok = self._auto_launch(s)
             if ok and s.step in FLOW0_STEPS:
                 s.launched[s.step] = self._flow0(s)
-            s.generated = test_marks(s, s.step, self._touched(s, tr)[0])    # aunque falle: pudo escribir antes de laminar
+            saw_launch(s, before, self._touched(s, tr)[0])
             self._save(s)
             self._show_step(s, tr, tr["auto_ready"] if ok else tr["auto_failed"], not ok)
 
@@ -3917,8 +3941,8 @@ if orca is not None:
             """Lo crudo que deshace lo que puso en el filamento la prueba de `step`, si cambia algo. El paso se deja:
             lo que se sabía de su prueba caduca."""
             live, i = self._touched(s, tr)
-            undo = test_cleanup(step, s.snapshot, s.values, i, live, test_marks(s, step, live))
-            s.generated = {}
+            undo = test_cleanup(step, s.snapshot, s.values, i, live, test_marks(s, step, live), s.kept)
+            s.generated, s.kept = {}, {}
             return {k: v for k, v in undo.items() if v != live[k]}
 
         def _recorded(self, s, step, result, extra, tr):
