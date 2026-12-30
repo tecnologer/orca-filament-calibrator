@@ -5,7 +5,7 @@
 # name = "Filament Calibrator"
 # description = "Guided per-filament calibration wizard for OrcaSlicer."
 # author = "tecnologer"
-# version = "0.2.6"
+# version = "0.2.7"
 # ///
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 tecnologer
@@ -965,6 +965,7 @@ class Session:
     start: dict = field(default_factory=dict)       # la base al empezar: elegir "current" cambia `base`, no esto
     copy: str = ""                                  # otro nombre que el usuario confirmó (la copia de un preset de sistema)
     origin: str = ""                                # impresora y variante al empezar: la columna depende de ellas
+    look: int | None = None                         # lectura ya hecha que se está viendo con Atrás; None: el paso en curso
 
     def __post_init__(self):
         if not self.steps:
@@ -1000,9 +1001,10 @@ class Session:
         """Aplica la lectura al paso actual (con los valores que el usuario editó), avanza
         y devuelve los valores a escribir. `extra`: datos del paso además de la lectura (p. ej. la placa).
         Guarda en `readings` todo lo que hace falta para explicar el resultado y para deshacerlo."""
-        step, cur, undo = self.step, self.current(), self._snapshot()
-        entry = self.entry(reading, overrides, extra)
-        result = entry["saved"]
+        return self._commit(self.entry(reading, overrides, extra))
+
+    def _commit(self, entry):
+        step, cur, undo, result = self.step, self.current(), self._snapshot(), entry["saved"]
         validate(result)
         self.readings.append({**entry, "undo": undo})
         self.idx += 1
@@ -1029,10 +1031,115 @@ class Session:
         entry = self.readings.pop()
         for k, v in entry.pop("undo").items():
             setattr(self, k, v)
-        self.undone.append(entry)
+        self.undone.append({**entry, "at": self.idx})
         cur = self.current()
         written = {} if entry["step"] in GUIDE_STEPS else entry["saved"]
         return {k: cur[k] for k in written if cur.get(k) not in (None, "")}
+
+    def prior(self):
+        """La última lectura deshecha de este mismo paso, si lo que ajusta sigue como al hacerla o ya tiene su resultado.
+        Una corregida no vuelve; la PA repetida no toma la de la primera vez."""
+        if self.done:
+            return None
+        cur, first = self.current(), self.steps.index(self.step)    # `at` falta en lo deshecho por versiones anteriores
+        return next((e for e in reversed(self.undone) if e["step"] == self.step and not e.get("revised")
+                     and e.get("at", first) == self.idx
+                     and all(same_value(cur.get(k), v) or same_value(cur.get(k), e["before"].get(k))
+                             for k, v in e["saved"].items())), None)
+
+    def own_results(self, live):
+        """[(clave, valor de la sesión, valor en Orca)]: Orca tiene el resultado de una prueba deshecha, no un cambio ajeno."""
+        done = {}
+        for e in self.undone:
+            if not e.get("revised") and e["step"] not in GUIDE_STEPS:
+                for k, v in e["saved"].items():
+                    done.setdefault(k, []).append(v)
+        cur = self.current()
+        return [(k, cur.get(k), live.get(k)) for k, vals in done.items() if k not in self.values
+                and not same_value(cur.get(k), live.get(k)) and any(same_value(v, live.get(k)) for v in vals)]
+
+    def redo(self, every=True):
+        """Recupera lo deshecho desde el paso en curso (o solo ese paso). Devuelve las lecturas recuperadas."""
+        out = []
+        while (entry := self.prior()) and (every or not out):
+            self.undone.remove(entry)
+            entry = {k: v for k, v in entry.items() if k != "at"}
+            if entry["step"] not in GUIDE_STEPS:    # Orca ya tenía el resultado: el original es el de antes de la prueba
+                self.base.update({k: entry["before"][k] for k in entry["saved"]
+                                  if k not in self.values and entry["before"].get(k) is not None})
+            # La PA se midió con el flujo que había antes de la prueba de flujo que la siguió.
+            flow = next((e["before"] for e in reversed(self.undone) if e["step"].startswith("flow") and not e.get("revised")
+                         and e["step"] == next((x for x in self.steps[self.idx:] if x.startswith("flow")), None)), None)
+            self._commit(entry)
+            if entry["step"] == "pa" and flow:
+                self.pa_flow = _flow(flow)
+            out.append(entry)
+        return out
+
+    @property
+    def pos(self):
+        """El paso en pantalla: el que se revisa o el que está en curso."""
+        return self.idx if self.look is None else self.look
+
+    def can_look(self, i):
+        """Si la lectura `i` se puede volver a ver (una sesión de 0.2.4 no guardó cómo se hizo)."""
+        return 0 <= i < min(self.idx, len(self.readings)) and "undo" in self.readings[i]
+
+    def at(self, i):
+        """Copia de la sesión como estaba al hacer la lectura `i`: con qué se imprimió, aunque después se corrigiera otra."""
+        entry = self.readings[i]
+        past = copy.deepcopy(self)
+        for k, v in copy.deepcopy(entry["undo"]).items():
+            setattr(past, k, v)
+        past.values.update({k: v for k, v in entry["before"].items() if v is not None})
+        past.steps, past.idx, past.look, past.readings = list(self.steps), i, None, past.readings[:i]
+        extra = entry["extra"]
+        if "flow0" in extra:
+            past.launched[entry["step"]] = extra["flow0"]
+        if "cur_contour" in extra:
+            past.xy_base = {"xy_contour_compensation": extra["cur_contour"], "xy_hole_compensation": extra["cur_hole"]}
+        return past
+
+    def revise(self, i, reading, overrides=None, extra=None):
+        """Corrige la lectura `i` sin tocar las demás: cada una se midió sobre su propia impresión. Devuelve lo que hay
+        que escribir; un valor que ajustó una prueba posterior se queda con el de esa prueba."""
+        old, past = self.readings[i], self.at(i)
+        entry = past.entry(reading, overrides, extra)
+        new, step = entry["saved"], entry["step"]
+        validate(new)
+        if all(entry[k] == old[k] for k in ("reading", "extra", "saved", "overrides")):
+            return {}
+        self.undone.append({**{k: v for k, v in old.items() if k != "undo"}, "revised": True})
+        self.readings[i] = {**entry, "undo": old["undo"]}
+        # Lo que la lectura vieja escribió y la nueva no (otra placa, velocidad opcional) vuelve a lo de antes.
+        cur = past.current()
+        change = {**{k: cur[k] for k in old["saved"] if cur.get(k) not in (None, "")}, **new}
+        live = dict(self.values)
+
+        def amend(state):
+            if step in GUIDE_STEPS:
+                state["guide"].update(change)
+                return
+            state["values"].update(change)
+            for k in change:
+                mark = [new[k], step] if k in new else old["undo"]["calibrated"].get(k)
+                if mark:
+                    state["calibrated"][k] = mark
+                else:
+                    state["calibrated"].pop(k, None)
+        for later in self.readings[i + 1:]:     # repetir una prueba posterior vuelve a este valor, no al corregido
+            amend(later["undo"])
+            change = {k: v for k, v in change.items() if k not in later["saved"]}
+        amend(vars(self))
+        if step in GUIDE_STEPS:
+            return {}
+        written = {k: v for k, v in change.items() if not same_value(v, live.get(k))}
+        if "filament_flow_ratio" in written and step.startswith("flow"):
+            if self.step == "pa" and "pa" in self.steps[:self.idx]:     # la repetición pendiente se decide otra vez
+                del self.steps[self.idx]
+                self.pa_rechecked = False
+            self._recheck_pa(first_float(written["filament_flow_ratio"]))
+        return written
 
     def _recheck_pa(self, flow):
         """Un cambio grande de flujo mueve la PA: se repite una vez, al terminar el flujo, si la PA ya se calibró
@@ -1191,6 +1298,10 @@ I18N = {
         "printed_use_session": "Con el de la calibración",
         "printed_use_current": "Con el actual",
         "drift_title": "Valores descartados",
+        "drift_title_start": "Ajustes cambiados",
+        "drift_start": "Estos ajustes cambiaron en Orca desde que empezó la calibración, y ninguna prueba los ha calibrado todavía. ¿Con cuáles quieres seguir?",
+        "drift_col_start": "Al empezar",
+        "drift_use_start": "Volver a los del principio",
         "target_title": "¿Es el filamento de la calibración?",
         "origin_title": "¿En qué impresora y variante?",
         "origin_q": "Esta calibración se empezó con una versión anterior del plugin, que no guardaba la impresora ni la variante del extrusor. Ahora está activa «{now}». No escribí nada. Si la calibración es de «{now}», sigue; si no, cambia la impresora o la variante en Orca.",
@@ -1260,7 +1371,7 @@ I18N = {
         "ai_doubt_same": "casi iguales a la pasada 1: punto medio",
         "ai_doubt_unsure": "no estaba seguro: punto medio",
         "ai_verify": "PA de verificación tras cambiar el flujo",
-        "ai_undone": "Pasos deshechos con Atrás y repetidos",
+        "ai_undone": "Lecturas corregidas o repetidas",
         "ai_notices": "Valores descartados por Orca",
         "ai_drift_session": "volví a aplicar los valores calibrados",
         "ai_drift_current": "seguí con los valores de Orca",
@@ -1268,6 +1379,15 @@ I18N = {
         "btn_start": "Empezar",
         "btn_next": "Siguiente",
         "btn_back": "Atrás",
+        "pa_again": "Esta prueba se repite a propósito: el Flow ratio pasó de {was} a {now} desde que la hiciste, y el Pressure advance depende de él.",
+        "review_note": "Ya hiciste esta prueba: esto es lo que pusiste. Mirarlo no cambia nada. Si corriges algo, se actualizan los valores de esta prueba y las demás se quedan como están.",
+        "btn_repeat": "Repetir desde esta prueba",
+        "undone_note": "Ya habías hecho estas pruebas y se deshicieron. Puedes recuperar los resultados sin volver a imprimir:",
+        "btn_redo": "Recuperar mis resultados",
+        "redone": "Recuperado: {steps}.",
+        "confirm_repeat": "¿Repetir desde esta prueba? Se deshacen sus valores y los de las pruebas siguientes, también en el filamento.",
+        "review_updated": "Corregiste {step}: {values}.",
+        "review_same": "Corregiste {step}. El filamento no cambia: ya tiene ese valor o el de una prueba posterior.",
         "btn_launch": "Generar prueba automáticamente",
         "btn_finish": "Aplicar perfil",
         "step_of": "Paso {n} de {total}",
@@ -1554,6 +1674,10 @@ I18N = {
         "printed_use_session": "With the calibration's one",
         "printed_use_current": "With the current one",
         "drift_title": "Discarded values",
+        "drift_title_start": "Changed settings",
+        "drift_start": "These settings changed in Orca since the calibration started, and no test has calibrated them yet. Which ones do you want to continue with?",
+        "drift_col_start": "At start",
+        "drift_use_start": "Go back to the starting values",
         "target_title": "Is this the calibration's filament?",
         "origin_title": "Which printer and variant?",
         "origin_q": "This calibration was started with an older version of the plugin, which did not store the printer or the extruder variant. «{now}» is active now. Nothing was written. If the calibration is for «{now}», continue; if not, change the printer or the variant in Orca.",
@@ -1623,7 +1747,7 @@ I18N = {
         "ai_doubt_same": "almost the same as pass 1: midpoint",
         "ai_doubt_unsure": "not sure: midpoint",
         "ai_verify": "PA check after the flow change",
-        "ai_undone": "Steps undone with Back and repeated",
+        "ai_undone": "Readings corrected or repeated",
         "ai_notices": "Values Orca discarded",
         "ai_drift_session": "I re-applied the calibrated values",
         "ai_drift_current": "I kept Orca's values",
@@ -1631,6 +1755,15 @@ I18N = {
         "btn_start": "Start",
         "btn_next": "Next",
         "btn_back": "Back",
+        "pa_again": "This test is repeated on purpose: the flow ratio went from {was} to {now} since you ran it, and pressure advance depends on the flow.",
+        "review_note": "You already did this test: this is what you entered. Looking changes nothing. If you correct something, the values of this test are updated and the other tests stay as they are.",
+        "btn_repeat": "Repeat from this test",
+        "undone_note": "You had already done these tests and they were undone. You can recover the results without printing again:",
+        "btn_redo": "Recover my results",
+        "redone": "Recovered: {steps}.",
+        "confirm_repeat": "Repeat from this test? Its values and those of the tests after it are undone, also in the filament.",
+        "review_updated": "You corrected {step}: {values}.",
+        "review_same": "You corrected {step}. The filament does not change: it already has that value, or the one from a later test.",
         "btn_launch": "Generate test automatically",
         "btn_finish": "Apply profile",
         "step_of": "Step {n} of {total}",
@@ -1917,6 +2050,10 @@ I18N = {
         "printed_use_session": "Com o da calibração",
         "printed_use_current": "Com o atual",
         "drift_title": "Valores descartados",
+        "drift_title_start": "Ajustes alterados",
+        "drift_start": "Estes ajustes mudaram no Orca desde que a calibração começou, e nenhum teste os calibrou ainda. Com quais você quer continuar?",
+        "drift_col_start": "No início",
+        "drift_use_start": "Voltar aos do início",
         "target_title": "É o filamento da calibração?",
         "origin_title": "Em qual impressora e variante?",
         "origin_q": "Esta calibração foi iniciada com uma versão anterior do plugin, que não guardava a impressora nem a variante do extrusor. Agora está ativa «{now}». Nada foi escrito. Se a calibração é de «{now}», continue; se não, mude a impressora ou a variante no Orca.",
@@ -1986,7 +2123,7 @@ I18N = {
         "ai_doubt_same": "quase iguais à passada 1: ponto médio",
         "ai_doubt_unsure": "sem certeza: ponto médio",
         "ai_verify": "PA de verificação após mudar o fluxo",
-        "ai_undone": "Passos desfeitos com Voltar e repetidos",
+        "ai_undone": "Leituras corrigidas ou repetidas",
         "ai_notices": "Valores descartados pelo Orca",
         "ai_drift_session": "reapliquei os valores calibrados",
         "ai_drift_current": "continuei com os valores do Orca",
@@ -1994,6 +2131,15 @@ I18N = {
         "btn_start": "Começar",
         "btn_next": "Próximo",
         "btn_back": "Voltar",
+        "pa_again": "Este teste se repete de propósito: o fluxo passou de {was} para {now} desde que você o fez, e o avanço de pressão depende do fluxo.",
+        "review_note": "Você já fez este teste: isto é o que você informou. Olhar não muda nada. Se corrigir algo, os valores deste teste são atualizados e os outros testes ficam como estão.",
+        "btn_repeat": "Repetir a partir deste teste",
+        "undone_note": "Você já tinha feito estes testes e eles foram desfeitos. Você pode recuperar os resultados sem imprimir de novo:",
+        "btn_redo": "Recuperar meus resultados",
+        "redone": "Recuperado: {steps}.",
+        "confirm_repeat": "Repetir a partir deste teste? Os valores dele e dos testes seguintes são desfeitos, também no filamento.",
+        "review_updated": "Você corrigiu {step}: {values}.",
+        "review_same": "Você corrigiu {step}. O filamento não muda: já tem esse valor ou o de um teste posterior.",
         "btn_launch": "Gerar teste automaticamente",
         "btn_finish": "Aplicar perfil",
         "step_of": "Passo {n} de {total}",
@@ -2450,6 +2596,9 @@ def step_view(s, tr, ctx=None):
         "max": hi,
         "can_back": s.idx > 0,
     }
+    if s.step == "pa" and "pa" in s.steps[:s.idx]:      # la repetición de _recheck_pa: sin explicarla parece un error
+        was = s.pa_flow if s.pa_flow is not None else _flow(s.base)
+        view["why"] = tr["pa_again"].format(was=fmt(was), now=fmt(_flow(s.current())))
     if ctx.get("caution"):
         view["caution"] = tr[ctx["caution"]]
     if topic == "flow":     # cómo leer los bloques, junto a ellos (los consejos se pueden ocultar)
@@ -2747,7 +2896,8 @@ input[aria-invalid=true]{border-color:var(--err)!important}
 :focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--orca-accent)!important;outline-offset:2px}
 .level{display:flex;align-items:flex-start;border:1px solid var(--orca-border);border-radius:8px;padding:12px;margin-top:8px;cursor:pointer}
 .level:has(input:checked){border-color:var(--orca-accent)}.level input{margin:4px 12px 0 0;flex:none}
-.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}.actions .end{margin-left:auto;display:flex;gap:8px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}.actions .end{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px}
+@media (max-width:480px){.actions>button,.actions .end,.actions .end button{flex:1 1 auto}}   /* panel angosto: llenan la fila; si no caben, se apilan al mismo ancho */
 button{min-height:32px;padding:6px 16px}
 button.secondary{background:transparent;color:var(--orca-fg);border-color:var(--orca-border)}
 button.danger{background:var(--err);border-color:var(--err)}
@@ -2940,12 +3090,15 @@ function viewDialog(m){
 function viewStep(m){
   let h=header(m.progress+" · "+m.title,true,true);
   h+=`<ol class="stepper" aria-label="${esc(m.progress)}">`+m.steps.map((s,i)=>`<li class="${i<m.current?"done":i===m.current?"cur":""}" title="${esc(s)}" ${i===m.current?'aria-current="step"':""}><span class="sr">${esc(s)}</span></li>`).join("")+`</ol>`;
+  if(m.why)h+=`<div class="notice">${ICON_INFO}<span>${esc(m.why)}</span></div>`;
+  if(m.review)h+=`<section class="card"><p style="margin-top:0">${esc(T.review_note)}</p><button class="secondary" onclick="askRepeat()">${esc(T.btn_repeat)}</button></section>`;
+  if(m.undone)h+=`<section class="card"><p style="margin-top:0">${esc(T.undone_note)}</p><ul class="help">${m.undone.map(([n,v])=>`<li><b>${esc(n)}</b>: ${esc(v)}</li>`).join("")}</ul><button class="secondary" onclick="send('redo',{at:${m.current},all:true})">${esc(T.btn_redo)}</button></section>`;
   if(m.save){   // la prueba crea un proyecto nuevo: antes, guardar el filamento (el plugin no puede)
     const nm=`<b class="pname">${esc(m.save.name)}</b>`;
     h+=`<section class="card" aria-labelledby="save-t"><h2 id="save-t" style="font-size:14px;margin:0 0 8px">${esc(T.save_title)}</h2><p class="help" style="margin-top:0">${esc(T.save_why)}</p>`;
     h+=`<ol class="howto"><li>${esc(T.save_open)}</li><li>${esc(T.save_click)}</li><li>${esc(m.save.new?T.save_name_new:T.save_name_same).replace("{name}",nm)}</li></ol></section>`;
     h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
-    h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button onclick="send('check_saved')">${esc(T.btn_saved)}</button></div></div><div id="confirm"></div>`;
+    h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('prev')">${esc(T.btn_back)}</button>`:""}<button onclick="send('check_saved')">${esc(T.btn_saved)}</button></div></div><div id="confirm"></div>`;
     return h+tools(true,true);
   }
   h+=tip("purpose",ICON_INFO,T.purpose_title,m.purpose);
@@ -2984,7 +3137,7 @@ function viewStep(m){
   }
   h+=`<fieldset class="preview" id="preview" hidden><legend>${esc(T.will_save)}</legend><div id="preview-v"></div><p class="help" id="preview-f"></p><div id="preview-limit" role="status"></div><p class="help">${esc(T.edit_hint)}</p></fieldset>`;
   h+=`<div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button>`;
-  h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
+  h+=`<div class="end">${m.can_back?`<button class="secondary" onclick="send('prev')">${esc(T.btn_back)}</button>`:""}<button id="next" onclick="submitReading()">${esc(T.btn_next)}</button></div></div><div id="confirm"></div>`;
   return h+tools(true,true);
 }
 // Cómo leer los bloques de flujo, junto a ellos; con filamento transparente, un aviso.
@@ -3054,10 +3207,28 @@ function overrides(){
   });
   return ok?o:null;
 }
+// Revisar un paso ya hecho (Atrás): se pinta lo que se puso; solo si el usuario toca algo se manda como corrección.
+// Igual con un paso deshecho (prior): sin tocarlo, Siguiente recupera esa lectura.
+let TOUCHED=false;
+const was=m=>m.review||m.prior;
+$("app").addEventListener("input",e=>{if(e.target.matches("input[name=r],input[name=plate],#r,#e,#o,#oy,#preview-v input"))TOUCHED=true;});
+function fillReview(m){
+  const {reading:v,extra:x}=was(m);
+  if(m.choices){const on=x.picks||[v];document.querySelectorAll("input[name=r]").forEach(i=>{i.checked=on.includes(parseFloat(i.value));});}
+  else if(m.measure){$("e").value=x.model??"";$("r").value=x.real??"";}
+  else{
+    if(m.plates){document.querySelectorAll("input[name=plate]").forEach(i=>{i.checked=i.value===x.plate;});pickPlate();}
+    if(m.xy){$("o").value=x.outer_x;$("oy").value=x.outer_y;}
+    $("r").value=v;
+  }
+  preview();
+}
 function submitReading(){
+  if(last.review&&!TOUCHED){send("next");return;}
+  if(last.prior&&!TOUCHED){send("redo",{at:last.current});return;}
   const o=overrides();
   if(o===null){document.querySelector('#preview-v input[aria-invalid=true]').focus();return;}
-  if(validReading(true))send("reading",{value:parseFloat(readingValue()),overrides:o,extra:extra()});
+  if(validReading(true))send("reading",{at:last.current,value:parseFloat(readingValue()),overrides:o,extra:extra()});
   else if(last.xy&&!validOuter(false))document.querySelector('#o[aria-invalid=true],#oy[aria-invalid=true]').focus();
   else (last.choices||(last.plates&&!plateOf())?document.querySelector('input[name=r],input[name=plate]'):$("r")).focus();
 }
@@ -3066,6 +3237,11 @@ function closeConfirm(){$("confirm").innerHTML="";if(OPENER)OPENER.focus();}
 function askCancel(){
   OPENER=document.activeElement;
   $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_reset)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(T.confirm_reset)}</p><div class="actions"><button class="secondary" id="no" onclick="closeConfirm()">${esc(T.btn_back)}</button><div class="end"><button class="secondary" onclick="send('reset')">${esc(T.btn_keep)}</button><button onclick="send('restore')">${esc(T.btn_restore)}</button></div></div></div>`;
+  $("no").focus();
+}
+function askRepeat(){
+  OPENER=document.activeElement;
+  $("confirm").innerHTML=`<div class="confirm" role="alertdialog" aria-label="${esc(T.confirm_repeat)}" onkeydown="if(event.key==='Escape')closeConfirm()"><p>${esc(T.confirm_repeat)}</p><div class="actions"><button class="secondary" id="no" onclick="closeConfirm()">${esc(T.btn_back)}</button><div class="end"><button onclick="send('back')">${esc(T.btn_repeat)}</button></div></div></div>`;
   $("no").focus();
 }
 // La pasada fina contradice a la gruesa: se reenvía la lectura con la respuesta.
@@ -3090,8 +3266,8 @@ let PENDING=null;   // la acción que esperaba (lectura o guardar): se reenvía 
 function viewDrift(m){
   PENDING=m.pending;
   const p=m.printed;   // la pregunta es con qué se imprimió la pieza, no qué se descartó
-  return header(p?T.printed_title:T.drift_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(m.text||T.drift_text)}</span></div><section class="card">${driftTable(m.rows,p&&T.printed_col)}${p?"":`<p class="help">${esc(T.drift_kept)}</p>`}</section>`
-    +`<div class="actions"><button class="secondary" onclick="resolveDrift('current')">${esc(p?T.printed_use_current:T.drift_use_current)}</button><div class="end"><button onclick="resolveDrift('session')">${esc(p?T.printed_use_session:T.drift_use_session)}</button></div></div>`;
+  return header(p?T.printed_title:m.start?T.drift_title_start:T.drift_title)+`<div class="notice warn" role="alert">${ICON_WARN}<span>${esc(m.text||T.drift_text)}</span></div><section class="card">${driftTable(m.rows,p?T.printed_col:m.start&&T.drift_col_start)}${p||m.start?"":`<p class="help">${esc(T.drift_kept)}</p>`}</section>`
+    +`<div class="actions"><button class="secondary" onclick="resolveDrift('current')">${esc(p?T.printed_use_current:T.drift_use_current)}</button><div class="end"><button onclick="resolveDrift('session')">${esc(p?T.printed_use_session:m.start?T.drift_use_start:T.drift_use_session)}</button></div></div>`;
 }
 let TARGET=null;   // la acción que se paró: con «es mi copia» se reenvía con ese nombre
 function viewTarget(m){
@@ -3125,7 +3301,7 @@ function viewSummary(m){
     h+=`<p class="error full" id="${id}-err" aria-live="polite"></p></div>`;
     if(kind==="color")COLOR0=v;
   }
-  h+=`</fieldset><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button><div class="end"><button class="secondary" onclick="send('back')">${esc(T.btn_back)}</button><button onclick="finish()">${esc(T.btn_finish)}</button></div></div><div id="confirm"></div>`;
+  h+=`</fieldset><div class="actions"><button class="secondary" onclick="askCancel()">${esc(T.btn_cancel)}</button><div class="end">${m.can_back?`<button class="secondary" onclick="send('prev')">${esc(T.btn_back)}</button>`:""}<button onclick="finish()">${esc(T.btn_finish)}</button></div></div><div id="confirm"></div>`;
   return h+tools(true,false);
 }
 // Como el editor de filamento de Orca: "Pick…" si no hay color.
@@ -3205,7 +3381,8 @@ function render(m){
     // La guía (xy) se copia a mano al perfil de proceso: solo lectura.
     const lim=(a,v)=>v===null||v===undefined?"":` ${a}="${esc(v)}"`;
     $("preview-v").innerHTML=m.fields.map(f=>{const id="ov-"+esc(f[0]);return `<div class="pf"><label for="${id}">${esc(f[1])}</label><input id="${id}" data-key="${esc(f[0])}" type="number"${lim("min",f[4])}${lim("max",f[5])} step="any" inputmode="decimal" value="${esc(f[2])}"${m.guide?" readonly":""} oninput="this.dataset.edited=1" aria-describedby="${id}-err"><span class="unit">${esc(f[3])}</span><p class="error full" id="${id}-err" aria-live="polite"></p></div>`;}).join("");
-    $("preview-f").textContent=m.formula||"";
+    if(was(last)&&!TOUCHED)for(const [k,v] of Object.entries(was(last).overrides||{})){const i=$("ov-"+k);if(i){i.value=v;i.dataset.edited=1;}}
+    $("preview-f").textContent=last.prior&&!TOUCHED?"":m.formula||"";   // lo recuperado no se recalcula
     // Solo se reescribe si el aviso cambia: cada tecla repinta la vista previa y no debe repetirlo.
     const lm=$("preview-limit"),lt=m.limit||"";
     if(lm.dataset.t!==lt){lm.dataset.t=lt;lm.innerHTML=lt?`<div class="notice warn">${ICON_WARN}<span>${esc(lt)}</span></div>`:"";}
@@ -3213,7 +3390,7 @@ function render(m){
     return;
   }
   if(m.screen==="doubt"){busy=false;document.querySelectorAll("button").forEach(b=>b.disabled=false);showDoubt(m);return;}   // sin repintar: los bloques marcados siguen
-  busy=false;last=m;dropPreview();
+  busy=false;last=m;TOUCHED=false;dropPreview();
   $("app").innerHTML=(VIEWS[m.screen]||(()=>""))(m);
   if(m.screen!=="done"&&m.notice)(document.querySelector(".stepper")||document.querySelector(".sub")||document.querySelector("h1")).insertAdjacentHTML("afterend",notice(m));
   announce(m.error||m.warn?"":m.screen==="done"?m.text:m.notice);   // los errores y avisos ya son role=alert
@@ -3222,8 +3399,9 @@ function render(m){
   if(m.screen==="step"){
     const inputs=document.querySelectorAll(m.choices?"input[name=r]":"#r,#e,#o,#oy");
     inputs.forEach(i=>{i.addEventListener(m.choices?"change":"input",()=>{validReading(false);preview();});i.addEventListener("keydown",e=>{if(e.key==="Enter")submitReading();});});
-    if(m.plates){if(plateOf()){pickPlate();$("r").focus();}else document.querySelector('input[name=plate]').focus();return;}
-    if(!m.choices){$(m.measure?"e":m.xy?"o":"r").focus();return;}
+    if(was(m)&&!m.save)fillReview(m);
+    else if(m.plates){if(plateOf()){pickPlate();$("r").focus();}else document.querySelector('input[name=plate]').focus();return;}
+    if(!was(m)&&!m.choices){$(m.measure?"e":m.xy?"o":"r").focus();return;}
   }
   const h1=document.querySelector("h1");if(h1)h1.focus({preventScroll:true});
 }
@@ -3585,7 +3763,7 @@ if orca is not None:
 
         # -- pantallas -------------------------------------------------------
         def _show_step(self, s, tr, notice=None, error=False):
-            if s.done:
+            if s.done and s.look is None:
                 cur, approx = s.base, approx_keys(s.readings)
                 rows = [[tr.get(f"k_{k}", k), show_value(k, cur.get(k, "-"), tr),
                          show_value(k, v, tr) + (f" ({tr['approx']})" if k in approx else "")]
@@ -3599,13 +3777,38 @@ if orca is not None:
                          for k, v in s.guide.items()]
                 self._post({"screen": "summary", "rows": rows, "name": profile_name(s, tr), "basic": basic, "unused": unused, "guide": guide,
                             "types": MATERIAL_TYPES, "vendors": list(self._catalog()[0]),
-                            "notice": notice, "error": error})
+                            "notice": notice, "error": error, "can_back": s.can_look(s.pos - 1)})
                 return
+            if s.look is not None:      # solo mirar: ni prueba nueva ni guardar
+                past, entry = s.at(s.look), s.readings[s.look]
+                self._post({**step_view(past, tr, self._step_ctx(past)), "can_back": s.can_look(s.look - 1), "can_launch": False,
+                            "notice": notice, "error": error,
+                            "review": {k: entry[k] for k in ("reading", "extra", "overrides")}})
+                return
+            self._adopt_results(s, tr)
             view = step_view(s, tr, self._step_ctx(s))
+            view["can_back"] = s.can_look(s.idx - 1)
+            if entry := s.prior():
+                view["prior"] = {"reading": entry["reading"], "extra": entry["extra"], "overrides": entry["saved"]}   # lo que se recupera
+                view["undone"] = [[tr[f"name_{e['step']}"], describe(e["saved"], tr)] for e in copy.deepcopy(s).redo()]
             view.update(can_launch=_tools() is not None and s.step not in NO_TEST, notice=notice, error=error)
             if s.unsaved and s.step not in NO_TEST:     # la prueba crea un proyecto nuevo: antes, guardar
                 view["save"] = self._save_hint(s, tr)
             self._post(view)
+
+        def _adopt_results(self, s, tr):
+            """Si Orca tiene resultados de pruebas deshechas (se guardaron antes de deshacerlas), se parte de ellos: son
+            tuyos, no hay nada que preguntar."""
+            names = orca.host.preset_bundle().current_filament_preset_names()
+            if not s.undone or names[s.slot - 1] != (s.copy or s.filament):
+                return
+            try:
+                rows = s.own_results(self._live_slot(s.slot, tr))
+            except ValueError:      # variante desconocida: lo dice la acción que escriba
+                return
+            if rows:
+                self._keep_current(s, {}, rows)
+                self._save(s)
 
         def _show_start(self, tr, notice=None):
             s = self._load()
@@ -3625,20 +3828,20 @@ if orca is not None:
         # Qué sesión exige cada acción: None = ninguna, "any" = alguna,
         # "active" = sin terminar, "done" = terminada. Lo demás -> pantalla de inicio.
         NEEDS = {"ready": None, "set_tips": None, "reset": None, "start": None, "reapply": None,
-                 "resume": "any", "back": "any", "restore": "any",
-                 "preview": "active", "launch": "active", "reading": "active", "check_saved": "active", "finish": "done", "use_calibrated": "done",
+                 "resume": "any", "prev": "any", "next": "any", "back": "any", "restore": "any",
+                 "preview": "active", "redo": "active", "launch": "active", "reading": "active", "check_saved": "active", "finish": "done", "use_calibrated": "done",
                  "dock": None, "panel_closed": None, "catalog": None, "diagnostic": None,
                  "ai_report": None, "benchy": None, "benchy_done": None}
         SILENT = ("preview", "set_tips", "panel_closed")  # la página no espera respuesta
 
         # Acciones que escriben en el filamento del slot: antes se comprueba que sea el de la sesión.
-        WRITES = {"reading", "back", "check_saved", "finish", "restore", "use_calibrated", "launch"}
+        WRITES = {"reading", "redo", "back", "check_saved", "finish", "restore", "use_calibrated", "launch"}
 
         def _handle(self, msg, tr):
             action = msg.get("action")
             s = self._load()
             need = self.NEEDS.get(action, "unknown")
-            if need is None or (s is not None and need in ("any", "done" if s.done else "active")):
+            if need is None or (s is not None and need in ("any", "done" if s.done and s.look is None else "active")):
                 if s is not None and action in self.WRITES and not self._check_target(s, msg, tr):
                     return
                 getattr(self, f"_do_{action}")(msg, s, tr)
@@ -3770,9 +3973,41 @@ if orca is not None:
         def _do_resume(self, msg, s, tr):
             self._show_step(s, tr)
 
+        def _do_prev(self, msg, s, tr):
+            """El botón Atrás: enseña lo que se puso en el paso anterior. No escribe ni deshace nada."""
+            if s.can_look(s.pos - 1):
+                s.look = s.pos - 1
+                self._save(s)
+            self._show_step(s, tr)
+
+        def _do_next(self, msg, s, tr):
+            """Siguiente sin haber corregido nada."""
+            self._look_next(s)
+            self._save(s)
+            self._show_step(s, tr)
+
+        def _do_redo(self, msg, s, tr):
+            """Recuperar lo deshecho: todo lo que sigue siendo válido (`all`), o solo el paso en pantalla."""
+            step = s.step
+            done = s.redo(bool(msg.get("all"))) if s.look is None and msg.get("at") == s.idx else []
+            values = {k: v for e in done if e["step"] not in GUIDE_STEPS for k, v in e["saved"].items()}
+            if values:
+                s.repeat = ""
+                self._write(s, values, tr, self._test_undo(s, step, tr))
+            self._save(s)
+            self._show_step(s, tr, tr["redone"].format(steps=", ".join(tr[f"name_{e['step']}"] for e in done)) if done else None)
+
+        def _look_next(self, s):
+            if s.look is not None:
+                s.look = s.look + 1 if s.look + 1 < s.idx else None
+
         def _do_back(self, msg, s, tr):
+            """Repetir desde la prueba que se está viendo (o la última): deshace esa y las siguientes, también en Orca."""
             raw = self._test_undo(s, s.step, tr)    # la prueba que se deja, antes de pedir guardar (V11-1)
-            values, s.repeat = s.back(), ""
+            target = s.idx - 1 if s.look is None else s.look
+            values, s.repeat, s.look = s.back(), "", None
+            while s.idx > target >= 0:
+                values.update(s.back())
             if values or raw:
                 self._write(s, values, tr, raw)
             self._save(s)
@@ -3781,6 +4016,7 @@ if orca is not None:
         def _do_preview(self, msg, s, tr):
             # Solo calcula: no registra ni aplica. Fuera de rango -> sin campos. `seq`: la página descarta respuestas viejas.
             seq = {"seq": msg["seq"]} if "seq" in msg else {}
+            s = s if s.look is None else s.at(s.look)
             try:
                 extra = self._step_extra(s, msg, tr)
                 value = reading_of(s.step, msg.get("value"), extra, s.params())
@@ -3851,8 +4087,9 @@ if orca is not None:
         def _ask_drift(self, s, msg, rows, shown, tr):
             pending = {k: v for k, v in msg.items() if k not in ("view", "drift", "drift_rows")}
             text, printed = drift_text(s.step, [k for k, _, _ in rows], tr)
+            start = not any(k in s.calibrated for k, _, _ in rows)      # ninguna prueba dio esos valores: son los iniciales
             self._post({"screen": "drift", "rows": self._drift_rows(s, rows, tr), "pending": {**pending, "drift_rows": shown},
-                        "text": text, "printed": printed})
+                        "text": text if printed or not start else tr["drift_start"], "printed": printed, "start": start and not printed})
 
         def _resolve_drift(self, s, msg, choice, rows, xy, tr):
             if choice == "session":
@@ -3905,22 +4142,24 @@ if orca is not None:
             self._show_step(s, tr)
 
         def _do_reading(self, msg, s, tr):
-            if s.unsaved and s.repeat == reading_key(msg):  # la misma lectura otra vez sin guardar: entrega repetida (C1-09)
+            # `at`: el paso que la página tenía delante. Una entrega repetida o de otra ventana no vale para otro paso.
+            if msg.get("at", s.pos) != s.pos or (s.look is None and s.unsaved and s.repeat == reading_key(msg)):   # C1-09
                 self._show_step(s, tr)
                 return
-            if self._drifted(msg, s, tr, TEST_WRITES.get(s.step, ())):
+            if s.look is None and self._drifted(msg, s, tr, TEST_WRITES.get(s.step, ())):
                 return
+            now = s if s.look is None else s.at(s.look)     # corregir: se calcula con lo que había al hacer la prueba
             # float() rechaza texto/None y compute() rechaza NaN y valores fuera de rango.
-            step, extra = s.step, self._step_extra(s, msg, tr)
-            reading, doubt = reading_of(step, msg.get("value"), extra, s.params()), extra.pop("doubt", None)
+            step, extra = now.step, self._step_extra(now, msg, tr)
+            reading, doubt = reading_of(step, msg.get("value"), extra, now.params()), extra.pop("doubt", None)
             if reading is None:
                 self._show_step(s, tr, tr["err_gap"], True)
                 return
             # Después del aviso de cambios: la cifra del botón ya usa la base elegida (revisión 4, V4-3).
             # Una respuesta a una pregunta que no procede se ignora (V15-4).
-            if step == "flow_pass2" and pass2_doubt(s.readings, reading):
+            if step == "flow_pass2" and pass2_doubt(now.readings, reading):
                 if doubt is None:
-                    self._ask_doubt(s, msg, reading, extra, tr)
+                    self._ask_doubt(now, msg, reading, extra, tr)
                     return
                 extra["doubt"], reading = doubt, reading if doubt == "clear" else reading / 2
             self._record(s, msg, reading, extra, tr)
@@ -3930,7 +4169,27 @@ if orca is not None:
             if "doubt" in extra:            # el valor es el del botón elegido, no una edición anterior
                 overrides.pop("filament_flow_ratio", None)
             s.repeat, step = reading_key(msg), s.step
+            if s.look is not None:
+                self._revised(s, reading, overrides, extra, tr)
+                return
             self._recorded(s, step, s.record(reading, overrides, extra), extra, tr)
+
+        def _revised(self, s, reading, overrides, extra, tr):
+            """Tras corregir una lectura ya hecha: escribir solo lo que cambia y seguir con el paso siguiente."""
+            i, old = s.look, s.readings[s.look]
+            written = s.revise(i, reading, overrides, extra)
+            entry = s.readings[i]
+            self._look_next(s)
+            if entry["step"] == "bed":
+                self._save_prefs(last_plate=extra["plate"])
+            if written:     # la prueba en curso, si ya se creó, usaba el valor viejo: se deshace y se vuelve a crear
+                s.launched.pop(s.step, None)
+                self._write(s, written, tr, self._test_undo(s, s.step, tr))
+            self._save(s)
+            shown = entry["saved"] if entry["step"] in GUIDE_STEPS else written
+            notice = tr["review_updated" if shown else "review_same"].format(
+                step=tr[f"name_{entry['step']}"], values=describe(shown, tr))
+            self._show_step(s, tr, None if entry is old else notice)
 
         def _touched(self, s, tr):
             """(lo que tienen ahora en crudo las claves que escriben las pruebas, columna activa)."""

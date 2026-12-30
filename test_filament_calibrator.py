@@ -430,6 +430,148 @@ def check_wizard_back():
     assert FAKE.commits == []
 
 
+def check_review():
+    """El botón Atrás enseña lo que se puso sin deshacer nada; solo una corrección cambia valores."""
+    es, name, flow = I18N["es"], "Conjure PLA Silk @K1", "filament_flow_ratio"
+    send = lambda action, **kw: talk(dict(action=action, **kw))[0]
+    cfg = lambda: FAKE.preset(name).cfg
+    session = lambda: json.loads(own_session().read_text())
+    # El caso reportado: con cambios sin guardar, Atrás no se queda en la pantalla de guardar ni toca el filamento.
+    FAKE.reset()
+    send("start", level="custom", tests=["temp", "mvs", "flow"], filament=name)
+    send("reading", value=215, at=0)
+    _saved()
+    v = send("reading", value=20, at=1)
+    assert v["save"] and v["can_back"]
+    before, saved, FAKE.commits = dict(cfg()), session(), []
+    v = send("prev")
+    assert v["title"] == es["name_mvs"] and "save" not in v and v["review"]["reading"] == 20 and v["can_back"], v
+    assert send("ready", view="panel") and send("preview", value=20)["fields"][0][2] == saved["values"]["filament_max_volumetric_speed"]
+    v = send("prev")
+    assert v["title"] == es["name_temp"] and v["review"]["reading"] == 215 and not v["can_back"] and not v["can_launch"], v
+    assert send("prev")["title"] == es["name_temp"]                    # no hay más atrás
+    assert send("next")["title"] == es["name_mvs"]
+    assert send("next")["save"]                                        # de vuelta al paso en curso
+    assert FAKE.commits == [] and cfg() == before and session() == saved, FAKE.commits
+    # Corregir la temperatura escribe solo la temperatura; el flujo máximo medido se queda.
+    send("prev"), send("prev")
+    v = send("reading", value=210, at=0)
+    assert v["title"] == es["name_mvs"] and "210" in v["notice"] and v["review"], v
+    assert FAKE.commits == [(1, {"nozzle_temperature": "210,225", "nozzle_temperature_initial_layer": "215,230"})], FAKE.commits
+    assert send("reading", value=210, at=0)["title"] == es["name_mvs"] and len(FAKE.commits) == 1      # entrega repetida
+    assert send("next")["save"] and send("reading", value=999, at=0)["error"] is False
+    # Repetir desde la segunda deshace esa, y conserva la corrección de la primera.
+    send("prev")
+    v = send("back")
+    assert v["title"] == es["name_mvs"] and "review" not in v and session()["values"]["nozzle_temperature"] == "210", v
+    assert cfg()["nozzle_temperature"] == "210,225" and session()["calibrated"]["nozzle_temperature"] == ["210", "temp"]
+    # Desde la primera, todas.
+    _saved()
+    send("reading", value=20)
+    send("prev"), send("prev")
+    assert send("back")["title"] == es["name_temp"] and cfg()["nozzle_temperature"] == "220,225" and session()["values"] == {}
+
+    # Lo deshecho se ofrece y se recupera de una vez, con una sola escritura; también lo deshecho por una versión anterior (sin `at`).
+    data = session()
+    for e in data["undone"]:
+        e.pop("at", None)
+    own_session().write_text(json.dumps(data))
+    v = send("resume")
+    assert v["prior"]["reading"] == 210 and [x[0] for x in v["undone"]] == [es["name_temp"], es["name_mvs"]], v
+    assert send("redo", at=3, all=True)["title"] == es["name_temp"]     # de otra pantalla: no vale
+    FAKE.commits = []
+    v = send("redo", at=0, all=True)
+    assert v["title"] == es["name_flow_pass1"] and v["save"] and "prior" not in v and len(FAKE.commits) == 1, v
+    assert cfg()["nozzle_temperature"] == "210,225" and session()["values"]["filament_max_volumetric_speed"] == saved["values"]["filament_max_volumetric_speed"]
+    # Paso a paso: Siguiente sin tocar recupera solo ese; una lectura nueva también deja ofrecer la siguiente.
+    send("prev"), send("prev"), send("back")
+    assert send("redo", at=0)["prior"]["reading"] == 20 and session()["idx"] == 1
+    send("prev"), send("back")
+    assert send("reading", value=215, at=0)["prior"]["reading"] == 20
+
+    # El caso reportado: el Atrás viejo deshizo todo, pero Orca conserva lo calibrado. No se pregunta, y mucho menos llamando
+    # «calibrados» a los valores iniciales; recuperar repite la PA porque el flujo sí cambió, y Restaurar vuelve al original.
+    for step_by_step in (False, True):
+        FAKE.reset()
+        send("start", level="standard", filament=name)
+        original = dict(cfg())
+        for value in (215, 20, 0.04, 0.05):
+            send("reading", value=value)
+            _saved()
+        good, steps = dict(cfg()), session()["steps"]
+        for _ in range(4):
+            send("back")
+        cfg().update(good)
+        FAKE.commits = []
+        assert send("resume")["prior"]["reading"] == 215 and FAKE.commits == []
+        if step_by_step:            # escribir la primera a mano, como en el reporte
+            v = send("reading", value=215)
+            assert v["screen"] == "step" and v["title"] == es["name_mvs"] and v["prior"]["reading"] == 20, v
+        v = send("redo", at=session()["idx"], all=True)
+        assert v["title"] == es["name_pa"] and "0.98" in v["why"] and session()["steps"] == steps and cfg() == good, v
+        send("restore")
+        assert {k: cfg()[k] for k in original} == original, {k: (cfg()[k], original[k]) for k in original if cfg()[k] != original[k]}
+    # Un ajuste que ninguna prueba calibró no se presenta como calibrado.
+    FAKE.reset()
+    send("start", level="standard", filament=name)
+    cfg()[flow] = "0.91,0.95"
+    v = send("reading", value=215)
+    assert v["screen"] == "drift" and v["start"] and v["text"] == es["drift_start"], v
+
+    # Flujo: la segunda pasada se midió sobre lo impreso. Corregir la primera no la mueve, y corregirla usa su base original.
+    FAKE.reset()
+    send("start", level="custom", tests=["flow"], filament=name)
+    send("reading", value=5)
+    _saved()
+    v = send("reading", value=-2)
+    assert v["screen"] == "summary" and v["can_back"]
+    final = cfg()[flow]
+    send("prev"), send("prev")
+    FAKE.commits = []
+    v = send("reading", value=0, at=0)
+    assert v["notice"] == es["review_same"].format(step=es["name_flow_pass1"]) and cfg()[flow] == final and not FAKE.commits, v
+    send("reading", value=-1, at=1)
+    assert cfg()[flow].split(",")[0] == "1.019", cfg()[flow]            # 1.029 * 0.99, no 0.98 * 0.99
+    assert [u["step"] for u in session()["undone"]] == ["flow_pass1", "flow_pass2"]
+
+    # La PA repetida dice por qué, y se quita si al corregir el flujo ya no hace falta.
+    FAKE.reset()
+    send("start", level="custom", tests=["pa", "yolo"], filament=name)
+    v = send("reading", value=0.04)
+    _saved()
+    assert "why" not in v
+    v = send("reading", value=0.05)
+    assert v["title"] == es["name_pa"] and "0.98" in v["why"] and "1.03" in v["why"] and v["save"], v
+    send("prev")
+    assert send("reading", value=0.01, at=1)["screen"] == "summary" and session()["steps"] == ["pa", "flow_yolo"]
+    send("prev")
+    v = send("reading", value=0.05, at=1)
+    assert v["title"] == es["name_pa"] and v["why"] and session()["steps"] == ["pa", "flow_yolo", "pa"], v
+
+    # La PA repetida no ofrece la lectura de la primera; una pasada fina hecha sobre otra gruesa tampoco.
+    p = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "0.98"}, steps=["pa", "flow_yolo"])
+    p.record(0.04), p.record(0.05), p.back(), p.back()
+    assert [e["step"] for e in p.redo()] == ["pa", "flow_yolo"] and p.step == "pa" and p.undone == [] and p.prior() is None
+    f = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_flow_ratio": "0.98"}, steps=["flow_pass1", "flow_pass2"])
+    f.record(5), f.record(-2), f.back(), f.back(), f.record(0)
+    assert f.step == "flow_pass2" and f.prior() is None
+
+    # Cambiar de placa devuelve la primera a lo de antes.
+    s = Session(filament="X", slot=1, level="problem", bowden=False, steps=["bed"],
+                base={"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "60",
+                      "textured_plate_temp": "65", "textured_plate_temp_initial_layer": "65"})
+    s.record(55, None, {"plate": "smooth"})
+    s.revise(0, 60, None, {"plate": "textured"})
+    assert s.values["hot_plate_temp"] == "60" and s.values["textured_plate_temp"] == "60", s.values
+    assert set(s.calibrated) == {"textured_plate_temp", "textured_plate_temp_initial_layer"}, s.calibrated
+    # Agujeros: solo cambia la guía.
+    g = Session(filament="X", slot=1, level="problem", bowden=False, base={}, steps=["xy"])
+    g.record(9.6, None, {"outer_x": 20.3, "outer_y": 20.3, "cur_contour": 0, "cur_hole": 0})
+    was = dict(g.guide)
+    assert g.revise(0, 9.8, None, {"outer_x": 20.3, "outer_y": 20.3, "cur_contour": 0, "cur_hole": 0}) == {} and g.guide != was
+    talk({"action": "reset"})
+
+
 def rejects(fn, *args):
     try:
         fn(*args)
@@ -3382,6 +3524,7 @@ if __name__ == "__main__":
     check_wizard_start()
     check_wizard_flow()
     check_wizard_errors()
+    check_review()
     check_wizard_tips()
     check_tab_icon()
     check_variants()
