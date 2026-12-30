@@ -4,7 +4,7 @@
 
 Guided per-filament calibration wizard plugin for OrcaSlicer 2.5+. It walks you through the calibration tests, turns what you read off each print into profile values, and writes them into the filament profile.
 
-The UI is in English, Spanish or Brazilian Portuguese, following Orca's language.
+The UI is in English, Spanish, Brazilian Portuguese, German, Russian or Simplified Chinese, following Orca's language. Any other language falls back to English.
 
 ## Demo
 
@@ -214,7 +214,8 @@ The release workflow checks that the tag matches the plugin version, runs the te
 
 - In 2.5.x, applied values are not saved to disk until you press Save, which is why the wizard asks you to save before each test and checks it. If the values were lost anyway (for example Discard pressed before saving), *I saved it* applies them again and asks once more. Values discarded some other way are noticed at the next reading, before generating a test and before saving. It shows current vs. calibrated values and lets you choose. This covers every setting the wizard uses, including ones you changed yourself in Orca, since the test was printed with them. The wizard cannot know which profile a printed test actually used, so pick the values you printed with. Choosing the current ones keeps the calibrated values in the session: the summary offers them again, and they are only lost if you start a new calibration from scratch.
 - While Orca's calibration dialog is open, the panel next to Prepare can be read but not clicked: the dialog blocks the whole window.
-- The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently.
+- The Spanish and Portuguese dialog labels are translations; your Orca may word them slightly differently. The German, Russian and Chinese ones come from Orca 2.5.4's own translations.
+- The German, Russian and Chinese texts have not been reviewed by native speakers. If something reads wrong, please open an issue.
 - Filament settings hold one value per extruder variant (e.g. Direct Drive Standard / High Flow). The wizard reads and writes only the variant your printer uses and leaves the others untouched. Orca's temperature test puts its value in every variant; when the wizard undoes it, only a variant holding the tower's start temperature is put back, and only while that tower is not yet recorded and both temperatures changed (the same goes for the max flow and pressure advance values; a variant you edit after the test keeps your value while the other variant gets back its own), so a variant you changed keeps its value, also after Restore. Printers whose nozzles use different variants (e.g. some dual-nozzle machines) are not supported yet: the wizard stops with a message instead of guessing.
 - If pressure advance is adaptive in the filament, Orca ignores the fixed value; the pressure advance step warns about it.
 - Not affiliated with the OrcaSlicer project.

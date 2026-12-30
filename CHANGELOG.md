@@ -6,13 +6,15 @@ Orca shows the changelog as plain text, so write it without Markdown emphasis or
 
 ## 0.2.7
 
-Back no longer undoes your work.
+Back no longer undoes your work, and the wizard speaks German, Russian and Simplified Chinese.
 
 - Fix: Back undid the previous step and rewrote the filament, so the save screen covered every earlier step. Back now only shows what you entered, and changes nothing. If you correct a reading, only the values of that test are updated; later tests keep their results. To print a test again, use Repeat from this test: it undoes that test and the ones after it.
 - New: steps that were undone show the value they had, and Recover my results brings them back without printing again. It also works for steps undone with Back in an earlier version.
 - Fix: the discarded-values question could call the starting values Calibrated. It no longer asks if Orca already has your results, and settings no test has calibrated are labeled At start.
-- Fix: in a narrow panel, buttons with long labels wrapped out of line. They now stack at the same width.
+- Fix: in a narrow panel, buttons with long labels wrapped out of line, and the summary form and the dialog guide cut off units, the profile name and long labels.
 - When pressure advance is asked a second time because the flow ratio changed by 0.03 or more, the step now says why.
+- New: German, Russian and Simplified Chinese UI. The wizard follows Orca's language, and the names of menus, dialogs and fields are the ones Orca itself shows in that language. With Traditional Chinese it stays in English.
+- The new texts were not reviewed by native speakers. If something reads wrong, please open an issue on GitHub.
 
 ## 0.2.6
 
