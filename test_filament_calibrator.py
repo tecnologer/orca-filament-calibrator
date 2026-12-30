@@ -8,6 +8,7 @@ deja probar también la capa de Orca: on_message() recibe mensajes como los mand
 import itertools
 import json
 import re
+import string
 import subprocess
 import sys
 import tempfile
@@ -916,7 +917,7 @@ def check_formula():
     assert run("shrink", 120, {"filament_shrink": "150"}) == f"150 % × 120 / 100 = 180 → 150 % ({es['f_cap']})"
     assert run("bed", 45, {"hot_plate_temp": "60", "hot_plate_temp_initial_layer": "50"}, {"plate": "smooth"}) == \
         f"{es['k_hot_plate_temp_initial_layer']}: 45 + (50 − 60) = 35 → 45 °C ({es['f_floor']})"
-    for lang in ("en", "pt"):                                                          # mismo número final
+    for lang in I18N:                                                                  # mismo número final
         s2 = Session(filament="X", slot=1, level="custom", bowden=False, base={"filament_shrink": "150"}, steps=["shrink"])
         s2.record(120)
         assert fc.formula_text(s2.readings[0], I18N[lang]).endswith(f"→ 150 % ({I18N[lang]['f_cap']})"), lang
@@ -1101,7 +1102,7 @@ def check_views():
                         steps=["temp", "mvs", "pa", "flow_yolo", "flow_pass1", "flow_pass2", "retraction"])
             for i in range(len(s.steps)):
                 s.idx = i
-                for lang in ("es", "en"):
+                for lang in I18N:
                     v = step_view(s, I18N[lang])
                     lo, hi = v["min"], v["max"]
                     assert all(lo - 1e-9 <= c[0] <= hi + 1e-9 for c in v["choices"] or []), (s.step, v["choices"])
@@ -2815,9 +2816,16 @@ def check_restore():
 
 
 def check_i18n():
+    def marks(text):
+        return sorted(name for _, name, _, _ in string.Formatter().parse(text) if name is not None)
     for lang in I18N:
         assert I18N[lang].keys() == I18N["en"].keys(), (lang, I18N[lang].keys() ^ I18N["en"].keys())
-    assert [lang_of(c) for c in ("es_MX", "pt_BR", "pt", "en_US", "de_DE", None)] == ["es", "pt", "pt", "en", "en", "en"]
+        for k, text in I18N[lang].items():
+            assert text.strip() and marks(text) == marks(I18N["en"][k]), (lang, k, text)
+    codes = {"es_MX": "es", "pt_BR": "pt", "pt": "pt", "en_US": "en", "de_DE": "de", "de": "de", "ru_RU": "ru",
+             "zh_CN": "zh", "zh-CN": "zh", "zh": "zh",
+             "zh_TW": "en", "zh_HK": "en", "fr_FR": "en", "": "en", None: "en"}   # chino tradicional: no hay textos
+    assert {c: lang_of(c) for c in codes} == codes
     assert first_float("0.98;0.98") == 0.98 and first_float(["1.02"]) == 1.02 and first_float("") == 0.0
 
 
@@ -2915,7 +2923,9 @@ def check_wizard_start():
     assert (start["vendor"], start["filament"]) == ("Conjure", "Conjure PLA Silk @K1")
     assert start["symptoms"] == [[k, I18N["es"]["sym_" + k]] for k in SYMPTOMS] and start["history"] == []
     assert talk({"action": "ready"}, language="en_US")[0]["lang"] == "en"
-    assert talk({"action": "ready"}, language="pt_BR")[0]["t"] is I18N["pt"]
+    for code, lang in (("pt_BR", "pt"), ("de_DE", "de"), ("ru_RU", "ru"), ("zh_CN", "zh")):
+        i18n = talk({"action": "ready"}, language=code)[0]
+        assert i18n["t"] is I18N[lang] and i18n["lang"] == lang
 
     # El usuario cambia en Orca qué filamentos están activos: la página pide la lista otra vez.
     FAKE.preset("Generic PETG @K1").is_visible = False
@@ -3160,7 +3170,7 @@ def check_example_limit():
             s.idx = i
             p = s.params()
             h = h if h is not None else reading_range(s.step, p)[1] / 2
-            for lang in ("es", "en", "pt"):
+            for lang in I18N:
                 v = step_view(s, I18N[lang])
                 ex = v["example"]
                 assert v["how"] == I18N[lang][f"how_{s.step}"] and compute(s.step, h, {}, p)[key] in ex, (lang, ex)
