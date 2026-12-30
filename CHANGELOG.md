@@ -4,6 +4,16 @@ Each "## <version>" section becomes the notes of that release on GitHub and the 
 
 Orca shows the changelog as plain text, so write it without Markdown emphasis or code marks: no asterisks, no backticks. Start a line with "Fix:" for a fix and keep "- " for each item. The section must stay under 4000 characters, because the plugin hub cuts it there.
 
+## 0.2.7
+
+Back no longer undoes your work.
+
+- Fix: Back undid the previous step and rewrote the filament, so the save screen covered every earlier step. Back now only shows what you entered, and changes nothing. If you correct a reading, only the values of that test are updated; later tests keep their results. To print a test again, use Repeat from this test: it undoes that test and the ones after it.
+- New: steps that were undone show the value they had, and Recover my results brings them back without printing again. It also works for steps undone with Back in an earlier version.
+- Fix: the discarded-values question could call the starting values Calibrated. It no longer asks if Orca already has your results, and settings no test has calibrated are labeled At start.
+- Fix: in a narrow panel, buttons with long labels wrapped out of line. They now stack at the same width.
+- When pressure advance is asked a second time because the flow ratio changed by 0.03 or more, the step now says why.
+
 ## 0.2.6
 
 Fixes from a second review of the formulas, a Benchy check, and ties in pressure advance.

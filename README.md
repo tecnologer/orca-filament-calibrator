@@ -78,7 +78,9 @@ Your progress is saved after every step: switch tabs, or close Orca mid-calibrat
 
 When the flow ratio tests are done, if the final flow ratio is 0.03 or more away from the one pressure advance was measured with, Standard and Thorough repeat the pressure advance test once. Custom does too, but only if you picked pressure advance. Quick never repeats it, to stay quick.
 
-**Back** undoes the last step: the settings it wrote go back to what they were before it, so entering the same reading again gives the same result.
+**Back** shows what you entered in the earlier steps; looking changes nothing in the filament. If you correct a reading, only the values of that test are updated: later tests keep their results, because each was measured on its own print. **Repeat from this test** undoes that test and the ones after it, also in the filament, so you can print it again. If you change your mind, **Recover my results** brings back the undone results without printing.
+
+Pressure advance is asked a second time when the flow tests move the flow ratio by 0.03 or more, because pressure advance depends on it. The step says so.
 
 ### I have a problem
 
